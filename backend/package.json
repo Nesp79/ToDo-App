@@ -1,0 +1,286 @@
+import express from 'express';
+import cors from 'cors';
+import pg from 'pg';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+
+const { Pool } = pg;
+const app = express();
+
+const PORT = process.env.PORT || 3001;
+const DATABASE_URL = process.env.DATABASE_URL;
+const JWT_SECRET = process.env.JWT_SECRET || 'cambia-questa-chiave-segreta-su-render';
+const FAMILY_INVITE_CODE = process.env.FAMILY_INVITE_CODE || 'CASA-2026';
+
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+});
+
+app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
+app.use(express.json({ limit: '15mb' }));
+
+// --- Middleware autenticazione ---
+function authRequired(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ error: 'Accesso richiesto' });
+  try {
+    req.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Sessione scaduta, reinserisci il PIN' });
+  }
+}
+
+function adminRequired(req, res, next) {
+  if (req.user?.ruolo !== 'Admin') {
+    return res.status(403).json({ error: 'Operazione riservata agli amministratori' });
+  }
+  next();
+}
+
+// --- Health check ---
+app.get('/api/health', async (_req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ ok: true, db: 'connected' });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// --- 1. Verifica Codice Invito e lista profili selezionabili ---
+app.post('/api/auth/profiles', async (req, res) => {
+  const { inviteCode } = req.body || {};
+  if (!inviteCode || inviteCode.trim().toUpperCase() !== FAMILY_INVITE_CODE.trim().toUpperCase()) {
+    return res.status(403).json({ error: 'Codice famiglia non valido' });
+  }
+  const { rows } = await pool.query(
+    'SELECT id, nome, ruolo, colore FROM users WHERE attivo = TRUE ORDER BY created_at ASC'
+  );
+  res.json({ profiles: rows, needsInitialAdmin: rows.length === 0 });
+});
+
+// --- 2. Creazione primo Admin (solo se non esiste ancora nessun utente) ---
+app.post('/api/auth/setup-admin', async (req, res) => {
+  const { inviteCode, nome, pin, colore } = req.body || {};
+  if (!inviteCode || inviteCode.trim().toUpperCase() !== FAMILY_INVITE_CODE.trim().toUpperCase()) {
+    return res.status(403).json({ error: 'Codice famiglia non valido' });
+  }
+  if (!nome || !/^\d{4}$/.test(String(pin || ''))) {
+    return res.status(400).json({ error: 'Inserisci un nome e un PIN numerico di 4 cifre' });
+  }
+
+  const existing = await pool.query('SELECT COUNT(*)::int AS count FROM users');
+  if (existing.rows[0].count > 0) {
+    return res.status(409).json({ error: 'Setup iniziale già completato' });
+  }
+
+  const userId = `usr_${Date.now()}`;
+  const pinHash = await bcrypt.hash(String(pin), 10);
+  await pool.query(
+    'INSERT INTO users (id, nome, ruolo, colore, pin_hash) VALUES ($1, $2, $3, $4, $5)',
+    [userId, nome.trim(), 'Admin', colore || '#2563EB', pinHash]
+  );
+
+  // Crea gruppi e tipologie base
+  await pool.query(
+    `INSERT INTO groups (id, nome, is_system, membri_ids) VALUES
+      ('grp_family', 'Family', TRUE, $1::jsonb),
+      ('grp_adulti', 'Adulti', TRUE, $1::jsonb)
+     ON CONFLICT (id) DO NOTHING`,
+    [JSON.stringify([userId])]
+  );
+  await pool.query(
+    `INSERT INTO categories (id, nome, colore, icona) VALUES
+      ('cat_casa', 'Casa', '#10B981', 'home'),
+      ('cat_spesa', 'Spesa', '#F59E0B', 'shopping-cart'),
+      ('cat_salute', 'Salute & Documenti', '#EF4444', 'heart')
+     ON CONFLICT (id) DO NOTHING`
+  );
+
+  const token = jwt.sign({ id: userId, nome: nome.trim(), ruolo: 'Admin' }, JWT_SECRET, { expiresIn: '60d' });
+  res.json({ token, user: { id: userId, nome: nome.trim(), ruolo: 'Admin', colore: colore || '#2563EB' } });
+});
+
+// --- 3. Login con Profilo + PIN 4 cifre ---
+app.post('/api/auth/login-pin', async (req, res) => {
+  const { inviteCode, userId, pin } = req.body || {};
+  if (!inviteCode || inviteCode.trim().toUpperCase() !== FAMILY_INVITE_CODE.trim().toUpperCase()) {
+    return res.status(403).json({ error: 'Codice famiglia non valido' });
+  }
+  const { rows } = await pool.query('SELECT * FROM users WHERE id = $1 AND attivo = TRUE', [userId]);
+  const user = rows[0];
+  if (!user) return res.status(404).json({ error: 'Profilo non trovato' });
+
+  const valid = await bcrypt.compare(String(pin || ''), user.pin_hash);
+  if (!valid) return res.status(401).json({ error: 'PIN errato' });
+
+  const token = jwt.sign({ id: user.id, nome: user.nome, ruolo: user.ruolo }, JWT_SECRET, { expiresIn: '60d' });
+  res.json({
+    token,
+    user: { id: user.id, nome: user.nome, ruolo: user.ruolo, colore: user.colore },
+  });
+});
+
+// --- 4. Sincronizzazione completa filtrata per permessi utente ---
+app.get('/api/sync', authRequired, async (req, res) => {
+  const uid = req.user.id;
+  await runMediaCleanupIfNeeded();
+
+  const [usersRes, groupsRes, catsRes, tasksRes, attRes, settingsRes] = await Promise.all([
+    pool.query('SELECT id, nome, ruolo, colore, attivo FROM users ORDER BY created_at ASC'),
+    pool.query('SELECT * FROM groups ORDER BY is_system DESC, nome ASC'),
+    pool.query('SELECT * FROM categories ORDER BY nome ASC'),
+    pool.query(
+      `SELECT t.* FROM tasks t
+       LEFT JOIN groups g ON t.gruppo_id = g.id
+       WHERE (t.visibilita = 'Privata' AND t.creatore_id = $1)
+          OR (t.visibilita = 'Pubblica' AND (g.membri_ids ? $1 OR t.creatore_id = $1))
+       ORDER BY t.updated_at DESC`,
+      [uid]
+    ),
+    pool.query(
+      `SELECT a.* FROM attachments a
+       JOIN tasks t ON a.task_id = t.id
+       LEFT JOIN groups g ON t.gruppo_id = g.id
+       WHERE (t.visibilita = 'Privata' AND t.creatore_id = $1)
+          OR (t.visibilita = 'Pubblica' AND (g.membri_ids ? $1 OR t.creatore_id = $1))`,
+      [uid]
+    ),
+    pool.query("SELECT valore FROM settings WHERE chiave = 'media_cleanup'"),
+  ]);
+
+  res.json({
+    users: usersRes.rows,
+    groups: groupsRes.rows,
+    categories: catsRes.rows,
+    tasks: tasksRes.rows,
+    attachments: attRes.rows,
+    mediaCleanup: settingsRes.rows[0]?.valore || { enabled: true, daysAfterCompletion: 15 },
+  });
+});
+
+// --- 5. Creazione / Aggiornamento Attività con controllo visibilità ---
+app.post('/api/tasks', authRequired, async (req, res) => {
+  const uid = req.user.id;
+  const t = req.body;
+  const isPrivata = t.visibilita === 'Privata';
+
+  // Verifica permessi se l'attività esiste già
+  const existing = await pool.query('SELECT creatore_id, visibilita FROM tasks WHERE id = $1', [t.id]);
+  if (existing.rows[0]) {
+    if (existing.rows[0].visibilita === 'Privata' && existing.rows[0].creatore_id !== uid) {
+      return res.status(403).json({ error: 'Non puoi modificare un’attività privata altrui' });
+    }
+  }
+
+  const creatoreId = existing.rows[0]?.creatore_id || uid;
+  const assegnatari = isPrivata ? [creatoreId] : (t.assegnatari_ids || []);
+  const gruppoId = isPrivata ? null : (t.gruppo_id || 'grp_family');
+  const chiunqueGruppo = isPrivata ? false : Boolean(t.chiunque_gruppo);
+
+  await pool.query(
+    `INSERT INTO tasks (
+      id, titolo, note, stato, priorita, visibilita, gruppo_id, tipologia_id, creatore_id,
+      assegnatari_ids, chiunque_gruppo, data_scadenza, ora_scadenza, alert_giorni,
+      promemoria_at, durata_stimata_min, tempo_impiegato_sec, ricorrenza, sottoattivita,
+      tag, commenti, completata_at, eliminata_at, updated_at
+    ) VALUES (
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19::jsonb,$20::jsonb,$21::jsonb,$22,$23,NOW()
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      titolo = EXCLUDED.titolo,
+      note = EXCLUDED.note,
+      stato = EXCLUDED.stato,
+      priorita = EXCLUDED.priorita,
+      visibilita = EXCLUDED.visibilita,
+      gruppo_id = EXCLUDED.gruppo_id,
+      tipologia_id = EXCLUDED.tipologia_id,
+      assegnatari_ids = EXCLUDED.assegnatari_ids,
+      chiunque_gruppo = EXCLUDED.chiunque_gruppo,
+      data_scadenza = EXCLUDED.data_scadenza,
+      ora_scadenza = EXCLUDED.ora_scadenza,
+      alert_giorni = EXCLUDED.alert_giorni,
+      promemoria_at = EXCLUDED.promemoria_at,
+      durata_stimata_min = EXCLUDED.durata_stimata_min,
+      tempo_impiegato_sec = EXCLUDED.tempo_impiegato_sec,
+      ricorrenza = EXCLUDED.ricorrenza,
+      sottoattivita = EXCLUDED.sottoattivita,
+      tag = EXCLUDED.tag,
+      commenti = EXCLUDED.commenti,
+      completata_at = EXCLUDED.completata_at,
+      eliminata_at = EXCLUDED.eliminata_at,
+      updated_at = NOW()`,
+    [
+      t.id, t.titolo, t.note || '', t.stato || 'Aperta', t.priorita || 'Media',
+      isPrivata ? 'Privata' : 'Pubblica', gruppoId, t.tipologia_id || null, creatoreId,
+      JSON.stringify(assegnatari), chiunqueGruppo, t.data_scadenza || null, t.ora_scadenza || null,
+      t.alert_giorni || 0, t.promemoria_at || null, t.durata_stimata_min || 0,
+      t.tempo_impiegato_sec || 0, t.ricorrenza ? JSON.stringify(t.ricorrenza) : null,
+      JSON.stringify(t.sottoattivita || []), JSON.stringify(t.tag || []),
+      JSON.stringify(t.commenti || []), t.completata_at || null, t.eliminata_at || null,
+    ]
+  );
+
+  res.json({ ok: true });
+});
+
+// --- 6. Gestione Utenti (solo Admin) ---
+app.post('/api/admin/users', authRequired, adminRequired, async (req, res) => {
+  const { id, nome, ruolo, colore, pin, attivo } = req.body || {};
+  if (!nome) return res.status(400).json({ error: 'Nome obbligatorio' });
+
+  if (id) {
+    if (pin) {
+      if (!/^\d{4}$/.test(String(pin))) return res.status(400).json({ error: 'Il PIN deve avere 4 cifre' });
+      const pinHash = await bcrypt.hash(String(pin), 10);
+      await pool.query(
+        'UPDATE users SET nome=$1, ruolo=$2, colore=$3, pin_hash=$4, attivo=$5 WHERE id=$6',
+        [nome.trim(), ruolo || 'Utente', colore || '#3B82F6', pinHash, attivo !== false, id]
+      );
+    } else {
+      await pool.query(
+        'UPDATE users SET nome=$1, ruolo=$2, colore=$3, attivo=$4 WHERE id=$5',
+        [nome.trim(), ruolo || 'Utente', colore || '#3B82F6', attivo !== false, id]
+      );
+    }
+    return res.json({ ok: true });
+  }
+
+  if (!/^\d{4}$/.test(String(pin || ''))) {
+    return res.status(400).json({ error: 'Imposta un PIN numerico di 4 cifre per il nuovo utente' });
+  }
+  const newId = `usr_${Date.now()}`;
+  const pinHash = await bcrypt.hash(String(pin), 10);
+  await pool.query(
+    'INSERT INTO users (id, nome, ruolo, colore, pin_hash) VALUES ($1, $2, $3, $4, $5)',
+    [newId, nome.trim(), ruolo || 'Utente', colore || '#3B82F6', pinHash]
+  );
+  res.json({ ok: true, id: newId });
+});
+
+// --- Pulizia automatica foto/video dopo N giorni dalla chiusura ---
+async function runMediaCleanupIfNeeded() {
+  const cfgRes = await pool.query("SELECT valore FROM settings WHERE chiave = 'media_cleanup'");
+  const cfg = cfgRes.rows[0]?.valore;
+  if (!cfg?.enabled) return 0;
+
+  const days = Math.max(1, Number(cfg.daysAfterCompletion || 15));
+  const delRes = await pool.query(
+    `DELETE FROM attachments a
+     USING tasks t
+     WHERE a.task_id = t.id
+       AND t.stato = 'Completata'
+       AND t.completata_at IS NOT NULL
+       AND t.completata_at < NOW() - ($1 || ' days')::interval
+       AND a.tipo IN ('image', 'video')`,
+    [days]
+  );
+  return delRes.rowCount || 0;
+}
+
+app.listen(PORT, () => {
+  console.log(`API ToDo Family attiva sulla porta ${PORT}`);
+});
