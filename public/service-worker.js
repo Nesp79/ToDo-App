@@ -1,4 +1,4 @@
-const CACHE_NAME = 'family-todo-cache-v1';
+const CACHE_NAME = 'family-todo-cache-v2';
 
 // Risorse statiche critiche da precache-are per il funzionamento offline
 const PRECACHE_ASSETS = [
@@ -14,6 +14,8 @@ self.addEventListener('install', (event) => {
     caches.open(CACHE_NAME).then((cache) => {
       console.log('[Service Worker] Pre-caching delle risorse critiche');
       return cache.addAll(PRECACHE_ASSETS);
+    }).catch((err) => {
+      console.warn('[Service Worker] Errore durante il precache:', err);
     })
   );
   // Forza l'attivazione immediata del nuovo SW
@@ -41,38 +43,57 @@ self.addEventListener('activate', (event) => {
 
 // --- Intercettazione Fetch (Network First per API, Cache First per statici) ---
 self.addEventListener('fetch', (event) => {
-  const url = new URL(event.request.url);
+  const request = event.request;
+  const url = new URL(request.url);
+
+  // Ignora schemi non HTTP/HTTPS (es. chrome-extension://, moz-extension://, data:, blob:)
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return;
+  }
 
   // STRATEGIA 1: Bypass Cache per le chiamate API di sincronizzazione
-  // Se l'URL contiene '/api/', va sempre prima in rete (Network Only / Network First)
-  if (url.pathname.includes('/api/')) {
+  // Se l'URL contiene '/api/' o punta al backend Render, va sempre in rete
+  const isApiRequest =
+    url.pathname.includes('/api/') ||
+    url.hostname === 'todo-app-api-i7po.onrender.com' ||
+    url.hostname.endsWith('.onrender.com') && url.hostname !== self.location.hostname;
+
+  if (isApiRequest) {
     event.respondWith(
-      fetch(event.request)
-        .catch(() => {
-          // Se la rete cade durante una chiamata API, la richiesta fallisce
-          // (La gestione del fallback locale è già in App.jsx)
-          return new Response(JSON.stringify({ error: 'Offline, sync in attesa' }), {
-            status: 503,
-            headers: { 'Content-Type': 'application/json' },
-          });
-        })
+      fetch(request).catch(() => {
+        // Se la rete cade durante una chiamata API, la richiesta fallisce
+        // (La gestione del fallback locale è già in App.jsx)
+        return new Response(JSON.stringify({ error: 'Offline, sync in attesa' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      })
     );
     return;
   }
 
-  // STRATEGIA 2: Cache First per tutti gli altri asset (HTML, JS, CSS, icone, ecc.)
+  // Per richieste non GET statiche (es. POST/PUT/DELETE), lascia passare direttamente alla rete
+  if (request.method !== 'GET') {
+    return;
+  }
+
+  // STRATEGIA 2: Cache First per tutti gli altri asset GET (HTML, JS, CSS, icone, ecc.)
   // Prova a caricare dalla cache, se non presente va in rete e poi la salva
   event.respondWith(
-    caches.match(event.request).then((response) => {
+    caches.match(request).then((cachedResponse) => {
       // Ritorna la risorsa dalla cache se trovata
-      if (response) {
-        return response;
+      if (cachedResponse) {
+        return cachedResponse;
       }
 
       // Altrimenti, la scarica dalla rete
-      return fetch(event.request).then((networkResponse) => {
-        // Verifica che la risposta sia valida
-        if (!networkResponse || networkResponse.status !== 200 || networkResponse.type !== 'basic') {
+      return fetch(request).then((networkResponse) => {
+        // Verifica che la risposta sia valida e di tipo basic (stessa origine)
+        if (
+          !networkResponse ||
+          networkResponse.status !== 200 ||
+          networkResponse.type !== 'basic'
+        ) {
           return networkResponse;
         }
 
@@ -81,14 +102,19 @@ self.addEventListener('fetch', (event) => {
         const responseToCache = networkResponse.clone();
 
         caches.open(CACHE_NAME).then((cache) => {
-          cache.put(event.request, responseToCache);
+          return cache.put(request, responseToCache);
+        }).catch((err) => {
+          console.warn('[Service Worker] Impossibile salvare in cache:', request.url, err);
         });
 
         return networkResponse;
       });
     }).catch(() => {
-        // Opzionale: se non c'è rete e l'asset non è in cache, mostra una pagina offline generica
-        // (Per questa PWA, ci aspettiamo che /index.html sia sempre in cache)
+      // Fallback di navigazione su /index.html se la risorsa non è in cache e manca la rete
+      if (request.mode === 'navigate') {
+        return caches.match('/index.html');
+      }
+      return new Response('Offline', { status: 503, statusText: 'Service Unavailable' });
     })
   );
 });
