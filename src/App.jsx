@@ -3,8 +3,8 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 // ============================================================================
 // CONFIGURAZIONE E COSTANTI
 // ============================================================================
-const RENDER_API_FALLBACK = 'https://todo-app-api-i7po.onrender.com';
-const DEFAULT_API_URL = (import.meta?.env?.VITE_API_URL || RENDER_API_FALLBACK).trim();
+const FALLBACK_RENDER_API_URL = 'https://todo-app-api-i7po.onrender.com';
+const DEFAULT_API_URL = import.meta?.env?.VITE_API_URL || FALLBACK_RENDER_API_URL;
 const DB_NAME = 'todo_family_pwa_db';
 const DB_VERSION = 1;
 const SESSION_KEY = 'todo_family_session_v1';
@@ -12,6 +12,8 @@ const API_URL_KEY = 'todo_family_api_url_v1';
 
 const STATI = ['Aperta', 'In corso', 'Posticipata', 'Completata', 'Annullata'];
 const PRIORITA = ['Bassa', 'Media', 'Alta', 'Urgente'];
+const RUOLI = ['Admin', 'Membro', 'Bambino'];
+const COLORI_PROFILO = ['#2563EB', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6', '#EC4899', '#06B6D4'];
 
 const PRIORITA_STYLES = {
   Bassa: 'bg-slate-100 text-slate-700 border-slate-200',
@@ -51,11 +53,7 @@ async function saveLocalState(payload) {
     const tx = db.transaction('state', 'readwrite');
     tx.objectStore('state').put({ key: 'app_data', value: payload, updatedAt: Date.now() });
   } catch {
-    try {
-      localStorage.setItem('todo_family_fallback_v1', JSON.stringify(payload));
-    } catch {
-      // Ignora errori di quota storage
-    }
+    localStorage.setItem('todo_family_fallback_v1', JSON.stringify(payload));
   }
 }
 
@@ -69,20 +67,32 @@ async function loadLocalState() {
       req.onerror = () => resolve(null);
     });
   } catch {
-    try {
-      const raw = localStorage.getItem('todo_family_fallback_v1');
-      return raw ? JSON.parse(raw) : null;
-    } catch {
-      return null;
-    }
+    const raw = localStorage.getItem('todo_family_fallback_v1');
+    return raw ? JSON.parse(raw) : null;
   }
 }
 
 // ============================================================================
-// UTILITY DATE, RICORRENZE E PULIZIA MEDIA
+// UTILITY DATE, FORMATTAZIONE, RICORRENZE E PULIZIA MEDIA
 // ============================================================================
 function todayISO() {
   return new Date().toISOString().slice(0, 10);
+}
+
+function toLocalISO(dateObj) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const d = String(dateObj.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function formatDuration(sec = 0) {
+  const s = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(r).padStart(2, '0')}s`;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
 }
 
 function computeNextRecurrenceDate(currentDate, ricorrenza) {
@@ -130,43 +140,46 @@ function compressImageFile(file, maxWidth = 1280, quality = 0.78) {
   });
 }
 
-function formatDuration(sec = 0) {
-  const s = Math.max(0, Number(sec || 0));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const rem = s % 60;
-  if (h > 0) return `${h}h ${m}m ${rem}s`;
-  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+function createEmptyTask(userId, defaultCategoryId) {
+  return {
+    id: `tsk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    titolo: '',
+    note: '',
+    stato: 'Aperta',
+    priorita: 'Media',
+    visibilita: 'Pubblica',
+    gruppo_id: 'grp_family',
+    tipologia_id: defaultCategoryId || null,
+    creatore_id: userId,
+    assegnatari_ids: userId ? [userId] : [],
+    chiunque_gruppo: false,
+    data_scadenza: todayISO(),
+    ora_scadenza: '',
+    alert_giorni: 0,
+    durata_stimata_min: 0,
+    tempo_impiegato_sec: 0,
+    ricorrenza: { tipo: 'nessuna', intervallo: 1 },
+    sottoattivita: [],
+    tag: [],
+    commenti: [],
+    completata_at: null,
+    eliminata_at: null,
+    created_at: new Date().toISOString(),
+  };
 }
 
 // ============================================================================
 // COMPONENTE PRINCIPALE
 // ============================================================================
 export default function App() {
-  // --- Configurazione API & Sessione ---
   const [apiUrl, setApiUrl] = useState(() => {
-    const envUrl = import.meta?.env?.VITE_API_URL?.trim();
-    if (envUrl) {
-      localStorage.setItem(API_URL_KEY, envUrl);
-      return envUrl;
-    }
-    const saved = localStorage.getItem(API_URL_KEY)?.trim();
-    return saved || DEFAULT_API_URL;
+    const saved = localStorage.getItem(API_URL_KEY);
+    return saved && saved.trim() ? saved.trim() : DEFAULT_API_URL;
   });
 
   const [session, setSession] = useState(() => {
     try {
-      const parsed = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
-      // Se avevamo una sessione puramente locale ma ora c'è un URL API remoto, forza il login cloud
-      const activeApi =
-        import.meta?.env?.VITE_API_URL?.trim() ||
-        localStorage.getItem(API_URL_KEY)?.trim() ||
-        DEFAULT_API_URL;
-      if (parsed?.token === 'local-token' && activeApi) {
-        localStorage.removeItem(SESSION_KEY);
-        return null;
-      }
-      return parsed;
+      return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
     } catch {
       return null;
     }
@@ -174,9 +187,9 @@ export default function App() {
 
   const [syncStatus, setSyncStatus] = useState('offline'); // 'synced' | 'syncing' | 'offline'
 
-  // --- Stati Schermata Login (Codice Famiglia + Profilo + PIN) ---
+  // --- Stati Schermata Login ---
   const [inviteCode, setInviteCode] = useState(() => session?.inviteCode || '');
-  const [inviteVerified, setInviteVerified] = useState(() => Boolean(session?.inviteCode));
+  const [inviteVerified, setInviteVerified] = useState(false);
   const [loginProfiles, setLoginProfiles] = useState([]);
   const [needsInitialAdmin, setNeedsInitialAdmin] = useState(false);
   const [selectedProfileId, setSelectedProfileId] = useState('');
@@ -200,7 +213,7 @@ export default function App() {
   const [mediaCleanup, setMediaCleanup] = useState({ enabled: true, daysAfterCompletion: 15 });
 
   // --- Navigazione, Filtri, Modali e Toast ---
-  const [activeTab, setActiveTab] = useState('dashboard'); // 'dashboard' | 'pianificazione' | 'calendario' | 'cestino' | 'impostazioni'
+  const [activeTab, setActiveTab] = useState('dashboard');
   const [searchQuery, setSearchQuery] = useState('');
   const [filterStato, setFilterStato] = useState('ATTIVE');
   const [filterGruppo, setFilterGruppo] = useState('TUTTI');
@@ -209,28 +222,28 @@ export default function App() {
   const [sortBy, setSortBy] = useState('scadenza');
   const [compactView, setCompactView] = useState(false);
 
-  // Inserimento rapido & Modale attività
   const [quickTitle, setQuickTitle] = useState('');
   const [editingTask, setEditingTask] = useState(null);
-  const [newSubtaskText, setNewSubtaskText] = useState('');
+  const [newSubtaskTitle, setNewSubtaskTitle] = useState('');
   const [newCommentText, setNewCommentText] = useState('');
   const [lightboxMedia, setLightboxMedia] = useState(null);
   const [toast, setToast] = useState(null);
 
-  // Gestione utenti/gruppi/categorie in Impostazioni
-  const [newUserForm, setNewUserForm] = useState({ nome: '', ruolo: 'Membro', pin: '', colore: '#0EA5E9' });
+  // --- Impostazioni ---
+  const [newUserForm, setNewUserForm] = useState({ nome: '', ruolo: 'Membro', pin: '', colore: '#10B981' });
   const [newGroupName, setNewGroupName] = useState('');
-  const [newCategoryForm, setNewCategoryForm] = useState({ nome: '', colore: '#8B5CF6' });
+  const [newCategoryForm, setNewCategoryForm] = useState({ nome: '', colore: '#6366F1' });
 
-  // Focus Timer
+  // --- Focus Timer ---
   const [activeTimerTaskId, setActiveTimerTaskId] = useState(null);
 
-  // Calendario
-  const [calendarMode, setCalendarMode] = useState('month'); // 'month' | 'week'
+  // --- Calendario ---
+  const [calendarMode, setCalendarMode] = useState('month');
   const [calendarCursor, setCalendarCursor] = useState(() => new Date());
 
-  // Registrazione Audio
+  // --- Registrazione Audio ---
   const [isRecordingAudio, setIsRecordingAudio] = useState(false);
+  const [recordingTaskId, setRecordingTaskId] = useState(null);
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
 
@@ -239,16 +252,24 @@ export default function App() {
     [users, session]
   );
 
+  const isLocalOnlySession = Boolean(session?.token && session.token.startsWith('local-'));
+
   function showToast(message, type = 'info') {
-    const id = Date.now();
+    const id = Date.now() + Math.random();
     setToast({ message, type, id });
     setTimeout(() => {
-      setToast((prev) => (prev && prev.id === id ? null : prev));
-    }, 3500);
+      setToast((prev) => (prev?.id === id ? null : prev));
+    }, 3600);
+  }
+
+  function updateApiUrl(nextUrl) {
+    const clean = (nextUrl || '').trim().replace(/\/$/, '');
+    setApiUrl(clean);
+    localStorage.setItem(API_URL_KEY, clean);
   }
 
   // ============================================================================
-  // WRAPPER CHIAMATE API CON RINNOVO AUTOMATICO TOKEN JWT
+  // WRAPPER CHIAMATE API
   // ============================================================================
   async function apiFetch(path, options = {}) {
     const base = (apiUrl || '').trim().replace(/\/$/, '');
@@ -258,7 +279,7 @@ export default function App() {
       'Content-Type': 'application/json',
       ...(options.headers || {}),
     };
-    if (session?.token && session.token !== 'local-token') {
+    if (session?.token && !session.token.startsWith('local-')) {
       headers.Authorization = `Bearer ${session.token}`;
     }
 
@@ -271,13 +292,13 @@ export default function App() {
       localStorage.setItem(SESSION_KEY, JSON.stringify(updatedSession));
     }
 
-    if (res.status === 401 && session?.token && session.token !== 'local-token') {
-      const savedCode = session.inviteCode || '';
+    if (res.status === 401 && session?.token) {
+      const savedCode = session.inviteCode || inviteCode || '';
       setSession(null);
       localStorage.removeItem(SESSION_KEY);
       setInviteCode(savedCode);
-      setInviteVerified(Boolean(savedCode));
-      showToast('Sessione scaduta: reinserisci il PIN per continuare', 'warning');
+      setInviteVerified(false);
+      showToast('Sessione scaduta: reinserisci il PIN', 'warning');
       throw new Error('SESSION_EXPIRED');
     }
 
@@ -287,7 +308,7 @@ export default function App() {
   }
 
   // ============================================================================
-  // CARICAMENTO INIZIALE (CACHE LOCALE + SINCRONIZZAZIONE NEON/POSTGRESQL)
+  // CARICAMENTO INIZIALE E SINCRONIZZAZIONE
   // ============================================================================
   useEffect(() => {
     (async () => {
@@ -304,39 +325,53 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!session?.token) {
+    if (!session?.token || isLocalOnlySession) {
       setSyncStatus('offline');
       return;
     }
     syncFromCloud();
-  }, [session?.token, apiUrl]);
+  }, [session?.token, isLocalOnlySession, apiUrl]);
 
   async function syncFromCloud() {
     if (!apiUrl) {
       setSyncStatus('offline');
       return;
     }
+    if (!session?.token || session.token.startsWith('local-')) {
+      setSyncStatus('offline');
+      showToast('Sessione locale attiva: usa "Cambia profilo" per accedere al cloud', 'warning');
+      return;
+    }
     setSyncStatus('syncing');
     try {
       const data = await apiFetch('/api/sync');
-      if (data.users?.length) setUsers(data.users);
-      if (data.groups?.length) setGroups(data.groups);
-      if (data.categories?.length) setCategories(data.categories);
-      if (Array.isArray(data.tasks)) setTasks(data.tasks);
-      if (Array.isArray(data.attachments)) setAttachments(data.attachments);
-      if (data.mediaCleanup) setMediaCleanup(data.mediaCleanup);
+      const nextUsers = data.users || [];
+      const nextGroups = data.groups?.length ? data.groups : groups;
+      const nextCategories = data.categories?.length ? data.categories : categories;
+      const nextTasks = data.tasks || [];
+      const nextAttachments = data.attachments || [];
+      const nextCleanup = data.mediaCleanup || mediaCleanup;
+
+      setUsers(nextUsers);
+      setGroups(nextGroups);
+      setCategories(nextCategories);
+      setTasks(nextTasks);
+      setAttachments(nextAttachments);
+      setMediaCleanup(nextCleanup);
       setSyncStatus('synced');
+
       await saveLocalState({
-        users: data.users || users,
-        groups: data.groups || groups,
-        categories: data.categories || categories,
-        tasks: data.tasks || tasks,
-        attachments: data.attachments || attachments,
-        mediaCleanup: data.mediaCleanup || mediaCleanup,
+        users: nextUsers,
+        groups: nextGroups,
+        categories: nextCategories,
+        tasks: nextTasks,
+        attachments: nextAttachments,
+        mediaCleanup: nextCleanup,
       });
     } catch (err) {
       if (err.message !== 'SESSION_EXPIRED') {
         setSyncStatus('offline');
+        showToast(err.message || 'Impossibile raggiungere il server API', 'warning');
       }
     }
   }
@@ -375,12 +410,12 @@ export default function App() {
   }, [activeTimerTaskId]);
 
   // ============================================================================
-  // FLUSSO LOGIN (CODICE FAMIGLIA + SELEZIONE PROFILO + PIN 4 CIFRE)
+  // FLUSSO LOGIN
   // ============================================================================
   async function handleVerifyInvite(e) {
     e?.preventDefault();
     if (!inviteCode.trim()) {
-      showToast('Inserisci il Codice Famiglia', 'warning');
+      showToast('Inserisci il Codice Famiglia', 'error');
       return;
     }
     setAuthLoading(true);
@@ -390,21 +425,18 @@ export default function App() {
           method: 'POST',
           body: JSON.stringify({ inviteCode: inviteCode.trim() }),
         });
-        const profilesList = res.profiles || [];
-        setLoginProfiles(profilesList);
+        const profs = res.profiles || [];
+        setLoginProfiles(profs);
         setNeedsInitialAdmin(Boolean(res.needsInitialAdmin));
-        if (profilesList.length > 0) {
-          setSelectedProfileId(profilesList[0].id);
+        if (profs.length === 1) setSelectedProfileId(profs[0].id);
+        else if (profs.length > 0 && !profs.some((p) => p.id === selectedProfileId)) {
+          setSelectedProfileId(profs[0].id);
         }
         setInviteVerified(true);
       } else {
-        const activeProfiles = users.filter((u) => u.attivo !== false);
         setInviteVerified(true);
-        setLoginProfiles(activeProfiles);
-        setNeedsInitialAdmin(activeProfiles.length === 0);
-        if (activeProfiles.length > 0) {
-          setSelectedProfileId(activeProfiles[0].id);
-        }
+        setLoginProfiles(users);
+        setNeedsInitialAdmin(users.length === 0);
       }
     } catch (err) {
       showToast(err.message || 'Codice famiglia non valido', 'error');
@@ -434,6 +466,7 @@ export default function App() {
         const newSession = { token: res.token, user: res.user, inviteCode: inviteCode.trim() };
         setSession(newSession);
         localStorage.setItem(SESSION_KEY, JSON.stringify(newSession));
+        setSyncStatus('synced');
         showToast(`Benvenuto ${res.user.nome}! Profilo Admin creato`, 'success');
       } else {
         const adminUser = {
@@ -446,9 +479,10 @@ export default function App() {
         };
         setUsers([adminUser]);
         setGroups((prev) => prev.map((g) => ({ ...g, membri_ids: [adminUser.id] })));
-        const newSession = { token: 'local-token', user: adminUser, inviteCode: inviteCode.trim() };
+        const newSession = { token: `local-${Date.now()}`, user: adminUser, inviteCode: inviteCode.trim() };
         setSession(newSession);
         localStorage.setItem(SESSION_KEY, JSON.stringify(newSession));
+        setSyncStatus('offline');
       }
     } catch (err) {
       showToast(err.message || 'Errore creazione Admin', 'error');
@@ -478,16 +512,18 @@ export default function App() {
         setSession(newSession);
         localStorage.setItem(SESSION_KEY, JSON.stringify(newSession));
         setPinInput('');
+        setSyncStatus('synced');
         showToast(`Ciao ${res.user.nome}!`, 'success');
       } else {
         const found = users.find((u) => u.id === selectedProfileId);
         if (!found || (found.pinLocal && found.pinLocal !== pinInput)) {
           throw new Error('PIN errato');
         }
-        const newSession = { token: 'local-token', user: found, inviteCode: inviteCode.trim() };
+        const newSession = { token: `local-${Date.now()}`, user: found, inviteCode: inviteCode.trim() };
         setSession(newSession);
         localStorage.setItem(SESSION_KEY, JSON.stringify(newSession));
         setPinInput('');
+        setSyncStatus('offline');
       }
     } catch (err) {
       showToast(err.message || 'Accesso non riuscito', 'error');
@@ -497,19 +533,12 @@ export default function App() {
   }
 
   function handleSwitchProfile() {
-    const code = session?.inviteCode || inviteCode;
+    const code = session?.inviteCode || inviteCode || '';
     setSession(null);
     localStorage.removeItem(SESSION_KEY);
     setPinInput('');
-    if (code) {
-      setInviteCode(code);
-      setInviteVerified(true);
-      const list = users.filter((u) => u.attivo !== false);
-      setLoginProfiles(list);
-      if (list.length > 0 && !selectedProfileId) {
-        setSelectedProfileId(list[0].id);
-      }
-    }
+    setInviteCode(code);
+    setInviteVerified(false);
   }
 
   // ============================================================================
@@ -541,7 +570,8 @@ export default function App() {
       return exists ? prev.map((t) => (t.id === normalized.id ? normalized : t)) : [normalized, ...prev];
     });
 
-    if (apiUrl && session?.token && session.token !== 'local-token') {
+    if (apiUrl && session?.token && !session.token.startsWith('local-')) {
+      setSyncStatus('syncing');
       try {
         await apiFetch('/api/tasks', {
           method: 'POST',
@@ -552,6 +582,8 @@ export default function App() {
         setSyncStatus('offline');
         showToast('Salvato in locale (sync cloud in attesa)', 'warning');
       }
+    } else {
+      setSyncStatus('offline');
     }
   }
 
@@ -578,83 +610,15 @@ export default function App() {
     });
 
     const newTask = {
-      id: `tsk_${Date.now()}`,
+      ...createEmptyTask(currentUser.id, categories[0]?.id),
       titolo: cleanWords.join(' ') || quickTitle.trim(),
-      note: '',
-      stato: 'Aperta',
-      priorita: 'Media',
-      visibilita: 'Pubblica',
-      gruppo_id: 'grp_family',
-      tipologia_id: categories[0]?.id || null,
-      creatore_id: currentUser.id,
       assegnatari_ids: mentionedIds.length ? mentionedIds : [currentUser.id],
-      chiunque_gruppo: false,
-      data_scadenza: todayISO(),
-      ora_scadenza: '',
-      alert_giorni: 0,
-      durata_stimata_min: 0,
-      tempo_impiegato_sec: 0,
-      ricorrenza: { tipo: 'nessuna', intervallo: 1 },
-      sottoattivita: [],
       tag: tags,
-      commenti: [],
-      completata_at: null,
-      eliminata_at: null,
-      created_at: new Date().toISOString(),
     };
 
     setQuickTitle('');
     await persistTask(newTask);
     showToast('Attività creata', 'success');
-  }
-
-  function openNewTaskModal() {
-    if (!currentUser) return;
-    setEditingTask({
-      id: `tsk_${Date.now()}`,
-      titolo: '',
-      note: '',
-      stato: 'Aperta',
-      priorita: 'Media',
-      visibilita: 'Pubblica',
-      gruppo_id: groups[0]?.id || 'grp_family',
-      tipologia_id: categories[0]?.id || null,
-      creatore_id: currentUser.id,
-      assegnatari_ids: [currentUser.id],
-      chiunque_gruppo: false,
-      data_scadenza: todayISO(),
-      ora_scadenza: '',
-      alert_giorni: 0,
-      durata_stimata_min: 0,
-      tempo_impiegato_sec: 0,
-      ricorrenza: { tipo: 'nessuna', intervallo: 1 },
-      sottoattivita: [],
-      tag: [],
-      commenti: [],
-      completata_at: null,
-      eliminata_at: null,
-      created_at: new Date().toISOString(),
-      _isNew: true,
-    });
-  }
-
-  async function handleSaveModalTask(e) {
-    e.preventDefault();
-    if (!editingTask?.titolo?.trim()) {
-      showToast('Inserisci un titolo per l’attività', 'error');
-      return;
-    }
-    const { _isNew, ...cleanTask } = editingTask;
-    await persistTask({
-      ...cleanTask,
-      titolo: cleanTask.titolo.trim(),
-      completata_at:
-        cleanTask.stato === 'Completata' && !cleanTask.completata_at
-          ? new Date().toISOString()
-          : cleanTask.completata_at,
-    });
-    setEditingTask(null);
-    showToast(_isNew ? 'Attività creata' : 'Attività aggiornata', 'success');
   }
 
   async function handleCompleteTask(task) {
@@ -666,7 +630,7 @@ export default function App() {
       const nextDate = computeNextRecurrenceDate(task.data_scadenza || todayISO(), task.ricorrenza);
       const nextOccurrence = {
         ...task,
-        id: `tsk_${Date.now() + 1}`,
+        id: `tsk_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
         stato: 'Aperta',
         data_scadenza: nextDate,
         completata_at: null,
@@ -703,7 +667,7 @@ export default function App() {
   function handleDuplicateTask(task) {
     const copy = {
       ...task,
-      id: `tsk_${Date.now()}`,
+      id: `tsk_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
       titolo: `${task.titolo} (Copia)`,
       stato: 'Aperta',
       creatore_id: currentUser.id,
@@ -728,38 +692,22 @@ export default function App() {
     showToast('Attività ripristinata', 'success');
   }
 
-  function handlePermanentDelete(taskId) {
+  async function handleDeletePermanently(taskId) {
     setTasks((prev) => prev.filter((t) => t.id !== taskId));
     setAttachments((prev) => prev.filter((a) => a.task_id !== taskId));
+    if (apiUrl && session?.token && !session.token.startsWith('local-')) {
+      try {
+        await apiFetch(`/api/tasks/${taskId}`, { method: 'DELETE' });
+      } catch {
+        // Ignora se non presente
+      }
+    }
     showToast('Eliminata definitivamente', 'info');
   }
 
   // ============================================================================
-  // ALLEGATI IMMAGINI, DETTATURA VOCALE E REGISTRAZIONE AUDIO
+  // DETTATURA VOCALE, REGISTRAZIONE AUDIO E ALLEGATI
   // ============================================================================
-  async function handleImageUpload(e, taskId) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const compressed = await compressImageFile(file);
-      const newAtt = {
-        id: `att_${Date.now()}`,
-        task_id: taskId,
-        tipo: 'image',
-        nome_file: file.name.replace(/\.[^/.]+$/, '.jpg'),
-        mime_type: compressed.mimeType,
-        dimensione_byte: compressed.size,
-        data_url: compressed.dataUrl,
-        created_at: new Date().toISOString(),
-      };
-      setAttachments((prev) => [...prev, newAtt]);
-      showToast('Foto allegata e compressa', 'success');
-    } catch {
-      showToast('Errore durante il caricamento immagine', 'error');
-    }
-    e.target.value = '';
-  }
-
   function startVoiceDictation(onResult) {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
@@ -774,7 +722,7 @@ export default function App() {
       onResult(transcript);
     };
     recognition.onerror = () => {
-      showToast('Errore durante il riconoscimento vocale', 'error');
+      showToast('Errore durante la dettatura vocale', 'error');
     };
     recognition.start();
     showToast('Parla ora...', 'info');
@@ -784,6 +732,7 @@ export default function App() {
     if (isRecordingAudio) {
       mediaRecorderRef.current?.stop();
       setIsRecordingAudio(false);
+      setRecordingTaskId(null);
       return;
     }
     try {
@@ -816,10 +765,64 @@ export default function App() {
       mediaRecorderRef.current = recorder;
       recorder.start();
       setIsRecordingAudio(true);
-      showToast('Registrazione audio avviata (clicca ancora per fermare)', 'info');
+      setRecordingTaskId(taskId);
+      showToast('Registrazione audio avviata...', 'info');
     } catch {
       showToast('Permesso microfono negato o non disponibile', 'error');
     }
+  }
+
+  async function handleFileAttachment(taskId, e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (file.type.startsWith('image/')) {
+      const compressed = await compressImageFile(file);
+      setAttachments((prev) => [
+        ...prev,
+        {
+          id: `att_${Date.now()}`,
+          task_id: taskId,
+          tipo: 'image',
+          nome_file: file.name,
+          mime_type: compressed.mimeType,
+          dimensione_byte: compressed.size,
+          data_url: compressed.dataUrl,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+      showToast('Immagine compressa e allegata', 'success');
+      return;
+    }
+
+    if (file.size > 6 * 1024 * 1024) {
+      showToast('File troppo grande (massimo 6 MB)', 'warning');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const tipo = file.type.startsWith('video/')
+        ? 'video'
+        : file.type.startsWith('audio/')
+          ? 'audio'
+          : 'file';
+      setAttachments((prev) => [
+        ...prev,
+        {
+          id: `att_${Date.now()}`,
+          task_id: taskId,
+          tipo,
+          nome_file: file.name,
+          mime_type: file.type || 'application/octet-stream',
+          dimensione_byte: file.size,
+          data_url: reader.result,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+      showToast('Allegato aggiunto', 'success');
+    };
+    reader.readAsDataURL(file);
   }
 
   // ============================================================================
@@ -892,86 +895,8 @@ export default function App() {
   }, [tasks, currentUser, groups]);
 
   // ============================================================================
-  // GESTIONE IMPOSTAZIONI (API URL, MEMBRI, GRUPPI, CATEGORIE, BACKUP JSON)
+  // BACKUP JSON EXPORT / IMPORT & IMPOSTAZIONI
   // ============================================================================
-  function handleSaveApiUrl(e) {
-    e.preventDefault();
-    const cleaned = (apiUrl || '').trim().replace(/\/$/, '');
-    setApiUrl(cleaned);
-    localStorage.setItem(API_URL_KEY, cleaned);
-    showToast(cleaned ? `URL API salvato: ${cleaned}` : 'Modalità locale attivata', 'success');
-    if (cleaned && session?.token && session.token !== 'local-token') {
-      syncFromCloud();
-    }
-  }
-
-  function handleAddMember(e) {
-    e.preventDefault();
-    if (!newUserForm.nome.trim() || !/^\d{4}$/.test(newUserForm.pin)) {
-      showToast('Inserisci nome e PIN di 4 cifre', 'error');
-      return;
-    }
-    const created = {
-      id: `usr_${Date.now()}`,
-      nome: newUserForm.nome.trim(),
-      ruolo: newUserForm.ruolo,
-      colore: newUserForm.colore,
-      pinLocal: newUserForm.pin,
-      attivo: true,
-    };
-    setUsers((prev) => [...prev, created]);
-    setGroups((prev) =>
-      prev.map((g, idx) =>
-        idx === 0 || (created.ruolo !== 'Ragazzo' && g.id === 'grp_adulti')
-          ? { ...g, membri_ids: Array.from(new Set([...(g.membri_ids || []), created.id])) }
-          : g
-      )
-    );
-    setNewUserForm({ nome: '', ruolo: 'Membro', pin: '', colore: '#0EA5E9' });
-    showToast(`Profilo ${created.nome} aggiunto`, 'success');
-  }
-
-  function handleAddGroup(e) {
-    e.preventDefault();
-    if (!newGroupName.trim()) return;
-    const grp = {
-      id: `grp_${Date.now()}`,
-      nome: newGroupName.trim(),
-      is_system: false,
-      membri_ids: currentUser ? [currentUser.id] : [],
-    };
-    setGroups((prev) => [...prev, grp]);
-    setNewGroupName('');
-    showToast(`Gruppo "${grp.nome}" creato`, 'success');
-  }
-
-  function toggleGroupMember(groupId, userId) {
-    setGroups((prev) =>
-      prev.map((g) => {
-        if (g.id !== groupId) return g;
-        const exists = (g.membri_ids || []).includes(userId);
-        return {
-          ...g,
-          membri_ids: exists ? g.membri_ids.filter((id) => id !== userId) : [...(g.membri_ids || []), userId],
-        };
-      })
-    );
-  }
-
-  function handleAddCategory(e) {
-    e.preventDefault();
-    if (!newCategoryForm.nome.trim()) return;
-    const cat = {
-      id: `cat_${Date.now()}`,
-      nome: newCategoryForm.nome.trim(),
-      colore: newCategoryForm.colore,
-      icona: 'tag',
-    };
-    setCategories((prev) => [...prev, cat]);
-    setNewCategoryForm({ nome: '', colore: '#8B5CF6' });
-    showToast(`Tipologia "${cat.nome}" aggiunta`, 'success');
-  }
-
   function handleExportJSON() {
     const payload = {
       exportedAt: new Date().toISOString(),
@@ -1011,43 +936,81 @@ export default function App() {
       }
     };
     reader.readAsText(file);
-    e.target.value = '';
+  }
+
+  async function handleAddUser(e) {
+    e.preventDefault();
+    if (!newUserForm.nome.trim() || !/^\d{4}$/.test(newUserForm.pin)) {
+      showToast('Inserisci nome e PIN di 4 cifre', 'error');
+      return;
+    }
+    const created = {
+      id: `usr_${Date.now()}`,
+      nome: newUserForm.nome.trim(),
+      ruolo: newUserForm.ruolo,
+      pin: newUserForm.pin,
+      pinLocal: newUserForm.pin,
+      colore: newUserForm.colore,
+      attivo: true,
+    };
+    setUsers((prev) => [...prev, created]);
+    setGroups((prev) =>
+      prev.map((g) => (g.id === 'grp_family' ? { ...g, membri_ids: [...(g.membri_ids || []), created.id] } : g))
+    );
+    setNewUserForm({ nome: '', ruolo: 'Membro', pin: '', colore: '#10B981' });
+    if (apiUrl && session?.token && !session.token.startsWith('local-')) {
+      try {
+        await apiFetch('/api/users', { method: 'POST', body: JSON.stringify(created) });
+      } catch {
+        // Ignora se endpoint non presente
+      }
+    }
+    showToast(`Profilo ${created.nome} aggiunto`, 'success');
+  }
+
+  function handleAddGroup(e) {
+    e.preventDefault();
+    if (!newGroupName.trim()) return;
+    const grp = {
+      id: `grp_${Date.now()}`,
+      nome: newGroupName.trim(),
+      is_system: false,
+      membri_ids: currentUser ? [currentUser.id] : [],
+    };
+    setGroups((prev) => [...prev, grp]);
+    setNewGroupName('');
+    showToast(`Gruppo "${grp.nome}" creato`, 'success');
+  }
+
+  function handleToggleGroupMember(groupId, userId) {
+    setGroups((prev) =>
+      prev.map((g) => {
+        if (g.id !== groupId) return g;
+        const exists = (g.membri_ids || []).includes(userId);
+        return {
+          ...g,
+          membri_ids: exists ? g.membri_ids.filter((id) => id !== userId) : [...(g.membri_ids || []), userId],
+        };
+      })
+    );
+  }
+
+  function handleAddCategory(e) {
+    e.preventDefault();
+    if (!newCategoryForm.nome.trim()) return;
+    const cat = {
+      id: `cat_${Date.now()}`,
+      nome: newCategoryForm.nome.trim(),
+      colore: newCategoryForm.colore,
+      icona: 'tag',
+    };
+    setCategories((prev) => [...prev, cat]);
+    setNewCategoryForm({ nome: '', colore: '#6366F1' });
+    showToast(`Tipologia "${cat.nome}" aggiunta`, 'success');
   }
 
   // ============================================================================
-  // CALENDARIO (MESE / SETTIMANA)
-  // ============================================================================
-  const calendarDays = useMemo(() => {
-    const base = new Date(calendarCursor.getFullYear(), calendarCursor.getMonth(), calendarCursor.getDate());
-    if (calendarMode === 'week') {
-      const dayOfWeek = (base.getDay() + 6) % 7; // 0 = Lun
-      const monday = new Date(base);
-      monday.setDate(base.getDate() - dayOfWeek);
-      return Array.from({ length: 7 }, (_, i) => {
-        const d = new Date(monday);
-        d.setDate(monday.getDate() + i);
-        return { date: d, iso: d.toISOString().slice(0, 10), inMonth: true };
-      });
-    }
-
-    const firstOfMonth = new Date(base.getFullYear(), base.getMonth(), 1);
-    const startOffset = (firstOfMonth.getDay() + 6) % 7;
-    const gridStart = new Date(firstOfMonth);
-    gridStart.setDate(firstOfMonth.getDate() - startOffset);
-
-    return Array.from({ length: 42 }, (_, i) => {
-      const d = new Date(gridStart);
-      d.setDate(gridStart.getDate() + i);
-      return {
-        date: d,
-        iso: d.toISOString().slice(0, 10),
-        inMonth: d.getMonth() === base.getMonth(),
-      };
-    });
-  }, [calendarCursor, calendarMode]);
-
-  // ============================================================================
-  // SCHERMATA DI ACCESSO (CODICE FAMIGLIA + SELEZIONE PROFILO + PIN 4 CIFRE)
+  // SCHERMATA DI ACCESSO
   // ============================================================================
   if (!session || !currentUser) {
     return (
@@ -1059,9 +1022,19 @@ export default function App() {
             </div>
             <h1 className="text-2xl font-bold text-slate-900">Family ToDo PWA</h1>
             <p className="text-sm text-slate-500">Organizzazione familiare e collaborativa</p>
-            {apiUrl && (
-              <p className="text-[11px] text-slate-400 truncate">Server: {apiUrl}</p>
-            )}
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              Server API (Neon / Render)
+            </label>
+            <input
+              type="url"
+              value={apiUrl}
+              onChange={(e) => updateApiUrl(e.target.value)}
+              placeholder={FALLBACK_RENDER_API_URL}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
           </div>
 
           <form onSubmit={handleVerifyInvite} className="space-y-2">
@@ -1090,15 +1063,14 @@ export default function App() {
           </form>
 
           {inviteVerified && needsInitialAdmin && (
-            <form onSubmit={handleInitialAdminSetup} className="space-y-4 pt-2 border-t border-slate-100">
-              <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 text-xs text-blue-800">
-                Spazio verificato. Configura il primo profilo <strong>Admin</strong> con un PIN a 4 cifre.
-              </div>
+            <form onSubmit={handleInitialAdminSetup} className="space-y-3 border-t border-slate-100 pt-4">
+              <p className="text-xs font-semibold text-blue-700 bg-blue-50 px-3 py-2 rounded-xl">
+                Primo accesso rilevato: crea il profilo Admin della famiglia.
+              </p>
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Nome Admin</label>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Nome Admin</label>
                 <input
                   type="text"
-                  required
                   value={adminSetupForm.nome}
                   onChange={(e) => setAdminSetupForm({ ...adminSetupForm, nome: e.target.value })}
                   placeholder="Es. Luca"
@@ -1107,27 +1079,26 @@ export default function App() {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">PIN (4 cifre)</label>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">PIN (4 cifre)</label>
                   <input
                     type="password"
                     inputMode="numeric"
                     maxLength={4}
-                    required
                     value={adminSetupForm.pin}
                     onChange={(e) =>
-                      setAdminSetupForm({ ...adminSetupForm, pin: e.target.value.replace(/\D/g, '').slice(0, 4) })
+                      setAdminSetupForm({ ...adminSetupForm, pin: e.target.value.replace(/\D/g, '') })
                     }
                     placeholder="1234"
                     className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm tracking-widest"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">Colore</label>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Colore</label>
                   <input
                     type="color"
                     value={adminSetupForm.colore}
                     onChange={(e) => setAdminSetupForm({ ...adminSetupForm, colore: e.target.value })}
-                    className="w-full h-[38px] rounded-xl border border-slate-300 px-1 py-0.5 cursor-pointer"
+                    className="w-full h-[38px] rounded-xl border border-slate-300 px-1 py-1 cursor-pointer"
                   />
                 </div>
               </div>
@@ -1136,58 +1107,58 @@ export default function App() {
                 disabled={authLoading}
                 className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 disabled:opacity-50"
               >
-                {authLoading ? 'Creazione...' : 'Crea Profilo Admin'}
+                Crea Admin ed entra
               </button>
             </form>
           )}
 
           {inviteVerified && !needsInitialAdmin && (
-            <form onSubmit={handleLoginPin} className="space-y-4 pt-2 border-t border-slate-100">
+            <form onSubmit={handleLoginPin} className="space-y-3 border-t border-slate-100 pt-4">
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
-                  Seleziona Profilo
+                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+                  Seleziona profilo
                 </label>
-                <div className="grid grid-cols-2 gap-2 max-h-44 overflow-y-auto">
-                  {loginProfiles.map((prof) => {
-                    const active = selectedProfileId === prof.id;
-                    return (
-                      <button
-                        type="button"
-                        key={prof.id}
-                        onClick={() => setSelectedProfileId(prof.id)}
-                        className={`flex items-center gap-2.5 p-2.5 rounded-xl border text-left transition ${
-                          active
-                            ? 'border-blue-600 bg-blue-50 ring-2 ring-blue-200'
-                            : 'border-slate-200 hover:bg-slate-50'
-                        }`}
-                      >
-                        <span
-                          className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shrink-0"
-                          style={{ backgroundColor: prof.colore || '#2563EB' }}
+                {loginProfiles.length === 0 ? (
+                  <p className="text-xs text-slate-500">Nessun profilo trovato per questo codice.</p>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2">
+                    {loginProfiles.map((prof) => {
+                      const active = selectedProfileId === prof.id;
+                      return (
+                        <button
+                          key={prof.id}
+                          type="button"
+                          onClick={() => setSelectedProfileId(prof.id)}
+                          className={`flex items-center gap-2 p-2.5 rounded-xl border text-left text-sm transition ${
+                            active
+                              ? 'border-blue-600 bg-blue-50 text-blue-900 font-semibold'
+                              : 'border-slate-200 hover:bg-slate-50 text-slate-700'
+                          }`}
                         >
-                          {prof.nome?.slice(0, 2).toUpperCase()}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="text-sm font-semibold text-slate-800 truncate">{prof.nome}</div>
-                          <div className="text-[11px] text-slate-500">{prof.ruolo || 'Membro'}</div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+                          <span
+                            className="w-3 h-3 rounded-full shrink-0"
+                            style={{ backgroundColor: prof.colore || '#2563EB' }}
+                          />
+                          <span className="truncate">{prof.nome}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">PIN (4 cifre)</label>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                  PIN (4 cifre)
+                </label>
                 <input
                   type="password"
                   inputMode="numeric"
                   maxLength={4}
-                  required
                   value={pinInput}
-                  onChange={(e) => setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                  onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ''))}
                   placeholder="••••"
-                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-center text-lg tracking-[0.5em] font-bold focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm tracking-widest focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
               </div>
 
@@ -1196,19 +1167,19 @@ export default function App() {
                 disabled={authLoading}
                 className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 disabled:opacity-50"
               >
-                {authLoading ? 'Accesso...' : 'Entra'}
+                {authLoading ? 'Accesso...' : 'Accedi e sincronizza'}
               </button>
             </form>
           )}
 
           {toast && (
             <div
-              className={`rounded-xl px-3.5 py-2.5 text-xs font-medium border ${
+              className={`rounded-xl px-3.5 py-2.5 text-xs font-medium ${
                 toast.type === 'error'
-                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                  ? 'bg-rose-50 text-rose-700 border border-rose-200'
                   : toast.type === 'warning'
-                  ? 'bg-amber-50 text-amber-800 border-amber-200'
-                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                    : 'bg-blue-50 text-blue-800 border border-blue-200'
               }`}
             >
               {toast.message}
@@ -1220,63 +1191,627 @@ export default function App() {
   }
 
   // ============================================================================
-  // INTERFACCIA PRINCIPALE GESTIONALE PWA
+  // RENDER CARD ATTIVITÀ
+  // ============================================================================
+  function renderTaskCard(task) {
+    const today = todayISO();
+    const isOverdue =
+      task.stato !== 'Completata' &&
+      task.stato !== 'Annullata' &&
+      task.data_scadenza &&
+      task.data_scadenza < today;
+    const isToday = task.data_scadenza === today;
+    const group = groups.find((g) => g.id === task.gruppo_id);
+    const category = categories.find((c) => c.id === task.tipologia_id);
+    const taskAttachments = attachments.filter((a) => a.task_id === task.id);
+    const isTimerRunning = activeTimerTaskId === task.id;
+    const subs = task.sottoattivita || [];
+
+    return (
+      <div
+        key={task.id}
+        className={`bg-white rounded-2xl border transition ${
+          isOverdue ? 'border-rose-300' : 'border-slate-200'
+        } ${compactView ? 'p-3' : 'p-4'} shadow-sm space-y-2.5`}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            {!task.eliminata_at && (
+              <button
+                type="button"
+                onClick={() => handleCompleteTask(task)}
+                title="Completa attività"
+                className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition ${
+                  task.stato === 'Completata'
+                    ? 'bg-emerald-600 border-emerald-600 text-white'
+                    : 'border-slate-300 hover:border-blue-600'
+                }`}
+              >
+                {task.stato === 'Completata' ? '✓' : ''}
+              </button>
+            )}
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3
+                  className={`font-semibold text-slate-900 ${
+                    compactView ? 'text-sm' : 'text-base'
+                  } ${task.stato === 'Completata' ? 'line-through text-slate-400' : ''}`}
+                >
+                  {task.titolo}
+                </h3>
+                <span
+                  className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+                    STATO_STYLES[task.stato] || STATO_STYLES.Aperta
+                  }`}
+                >
+                  {task.stato}
+                </span>
+                <span
+                  className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+                    PRIORITA_STYLES[task.priorita] || PRIORITA_STYLES.Media
+                  }`}
+                >
+                  {task.priorita}
+                </span>
+                {task.visibilita === 'Privata' && (
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-purple-50 text-purple-700 border border-purple-200">
+                    Privata
+                  </span>
+                )}
+                {group && task.visibilita !== 'Privata' && (
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                    {group.nome}
+                  </span>
+                )}
+                {category && (
+                  <span
+                    className="text-[11px] font-medium px-2 py-0.5 rounded-full text-white"
+                    style={{ backgroundColor: category.colore || '#10B981' }}
+                  >
+                    {category.nome}
+                  </span>
+                )}
+                {task.data_scadenza && (
+                  <span
+                    className={`text-xs font-medium ${
+                      isOverdue ? 'text-rose-600 font-semibold' : isToday ? 'text-blue-600' : 'text-slate-500'
+                    }`}
+                  >
+                    📅 {task.data_scadenza} {task.ora_scadenza ? `· ${task.ora_scadenza}` : ''}
+                  </span>
+                )}
+                {task.ricorrenza?.tipo && task.ricorrenza.tipo !== 'nessuna' && (
+                  <span className="text-[11px] text-indigo-600 font-medium">
+                    🔁 {task.ricorrenza.tipo}
+                  </span>
+                )}
+              </div>
+
+              {!compactView && task.note && (
+                <p className="text-sm text-slate-600 whitespace-pre-line">{task.note}</p>
+              )}
+
+              {(task.tag || []).length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {task.tag.map((tg) => (
+                    <span key={tg} className="text-[11px] text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md">
+                      #{tg}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+            {!task.eliminata_at ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setActiveTimerTaskId(isTimerRunning ? null : task.id)}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+                    isTimerRunning
+                      ? 'bg-rose-600 text-white border-rose-600'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {isTimerRunning ? '⏹' : '▶'} {formatDuration(task.tempo_impiegato_sec)}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => toggleAudioRecording(task.id)}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+                    isRecordingAudio && recordingTaskId === task.id
+                      ? 'bg-rose-600 text-white border-rose-600'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {isRecordingAudio && recordingTaskId === task.id ? '⏹ Stop' : '🎤 Audio'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDuplicateTask(task)}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50"
+                >
+                  Duplica
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingTask({ ...task })}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50"
+                >
+                  Modifica
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleMoveToTrash(task)}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-rose-600 border border-slate-200 hover:bg-rose-50"
+                >
+                  🗑
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleRestoreFromTrash(task)}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700"
+                >
+                  Ripristina
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDeletePermanently(task.id)}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-600 text-white hover:bg-rose-700"
+                >
+                  Elimina
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Sotto-attività */}
+        {!compactView && subs.length > 0 && (
+          <div className="pl-8 space-y-1 pt-1">
+            {subs.map((sub) => (
+              <label key={sub.id} className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(sub.done)}
+                  onChange={() => handleToggleSubtask(task, sub.id)}
+                  className="rounded border-slate-300"
+                />
+                <span className={sub.done ? 'line-through text-slate-400' : ''}>{sub.titolo}</span>
+              </label>
+            ))}
+          </div>
+        )}
+
+        {/* Allegati */}
+        {!compactView && taskAttachments.length > 0 && (
+          <div className="pl-8 flex flex-wrap gap-2 pt-1">
+            {taskAttachments.map((att) => (
+              <div key={att.id} className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-xs">
+                {att.tipo === 'audio' ? (
+                  <audio controls src={att.data_url} className="h-7 max-w-[200px]" />
+                ) : att.tipo === 'image' ? (
+                  <button
+                    type="button"
+                    onClick={() => setLightboxMedia(att)}
+                    className="text-blue-600 hover:underline font-medium"
+                  >
+                    🖼 {att.nome_file}
+                  </button>
+                ) : (
+                  <a
+                    href={att.data_url}
+                    download={att.nome_file}
+                    className="text-slate-700 hover:underline"
+                  >
+                    📎 {att.nome_file}
+                  </a>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ============================================================================
+  // VISTA CALENDARIO
+  // ============================================================================
+  function renderCalendarView() {
+    const year = calendarCursor.getFullYear();
+    const month = calendarCursor.getMonth();
+    const firstDay = new Date(year, month, 1);
+    const startOffset = (firstDay.getDay() + 6) % 7;
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const cells = [];
+
+    for (let i = 0; i < startOffset; i++) cells.push(null);
+    for (let d = 1; d <= daysInMonth; d++) cells.push(new Date(year, month, d));
+
+    const tasksByDate = new Map();
+    visibleTasks.forEach((t) => {
+      if (!t.data_scadenza) return;
+      const list = tasksByDate.get(t.data_scadenza) || [];
+      list.push(t);
+      tasksByDate.set(t.data_scadenza, list);
+    });
+
+    return (
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-lg font-bold text-slate-900 capitalize">
+            {calendarCursor.toLocaleDateString('it-IT', { month: 'long', year: 'numeric' })}
+          </h2>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCalendarCursor(new Date(year, month - 1, 1))}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
+            >
+              ← Mese prec.
+            </button>
+            <button
+              type="button"
+              onClick={() => setCalendarCursor(new Date())}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
+            >
+              Oggi
+            </button>
+            <button
+              type="button"
+              onClick={() => setCalendarCursor(new Date(year, month + 1, 1))}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
+            >
+              Mese succ. →
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-7 gap-1.5 text-center text-xs font-semibold text-slate-500">
+          {['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'].map((d) => (
+            <div key={d} className="py-1">
+              {d}
+            </div>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-7 gap-1.5">
+          {cells.map((dt, idx) => {
+            if (!dt) return <div key={`empty_${idx}`} className="min-h-[84px] bg-slate-50/50 rounded-xl" />;
+            const iso = toLocalISO(dt);
+            const dayTasks = tasksByDate.get(iso) || [];
+            const isToday = iso === todayISO();
+            return (
+              <div
+                key={iso}
+                className={`min-h-[84px] rounded-xl border p-1.5 space-y-1 ${
+                  isToday ? 'border-blue-500 bg-blue-50/30' : 'border-slate-200 bg-white'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className={`text-xs font-semibold ${isToday ? 'text-blue-600' : 'text-slate-700'}`}>
+                    {dt.getDate()}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingTask({
+                        ...createEmptyTask(currentUser.id, categories[0]?.id),
+                        data_scadenza: iso,
+                      })
+                    }
+                    className="text-[11px] text-slate-400 hover:text-blue-600"
+                    title="Nuova attività in questa data"
+                  >
+                    +
+                  </button>
+                </div>
+                {dayTasks.slice(0, 3).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setEditingTask({ ...t })}
+                    className="block w-full text-left text-[11px] truncate px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 hover:bg-blue-100"
+                  >
+                    {t.titolo}
+                  </button>
+                ))}
+                {dayTasks.length > 3 && (
+                  <div className="text-[10px] text-slate-500 px-1">+{dayTasks.length - 3} altre</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  // ============================================================================
+  // VISTA IMPOSTAZIONI
+  // ============================================================================
+  function renderSettingsView() {
+    return (
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Connessione Server & Backup */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-sm">
+          <h2 className="text-base font-bold text-slate-900">Server API & Sincronizzazione</h2>
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-slate-600">URL Backend Render / Neon</label>
+            <div className="flex gap-2">
+              <input
+                type="url"
+                value={apiUrl}
+                onChange={(e) => updateApiUrl(e.target.value)}
+                className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+              <button
+                type="button"
+                onClick={syncFromCloud}
+                className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
+              >
+                Sincronizza ora
+              </button>
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-slate-100 space-y-2">
+            <label className="flex items-center justify-between text-xs font-semibold text-slate-700">
+              <span>Pulizia automatica foto/video dopo chiusura (giorni)</span>
+              <input
+                type="checkbox"
+                checked={Boolean(mediaCleanup.enabled)}
+                onChange={(e) => setMediaCleanup({ ...mediaCleanup, enabled: e.target.checked })}
+              />
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={365}
+              value={mediaCleanup.daysAfterCompletion || 15}
+              onChange={(e) =>
+                setMediaCleanup({ ...mediaCleanup, daysAfterCompletion: Number(e.target.value) || 15 })
+              }
+              className="w-28 rounded-xl border border-slate-300 px-3 py-1.5 text-sm"
+            />
+          </div>
+
+          <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={handleExportJSON}
+              className="px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+            >
+              Esporta Backup JSON
+            </button>
+            <label className="px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
+              Importa Backup JSON
+              <input type="file" accept="application/json" onChange={handleImportJSON} className="hidden" />
+            </label>
+          </div>
+        </div>
+
+        {/* Profili Famiglia */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-sm">
+          <h2 className="text-base font-bold text-slate-900">Profili Famiglia</h2>
+          <div className="space-y-2">
+            {users.map((u) => (
+              <div
+                key={u.id}
+                className="flex items-center justify-between p-2.5 rounded-xl border border-slate-200 text-sm"
+              >
+                <div className="flex items-center gap-2.5">
+                  <span className="w-3.5 h-3.5 rounded-full" style={{ backgroundColor: u.colore || '#2563EB' }} />
+                  <span className="font-semibold text-slate-900">{u.nome}</span>
+                  <span className="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">{u.ruolo}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <form onSubmit={handleAddUser} className="space-y-2.5 border-t border-slate-100 pt-3">
+            <p className="text-xs font-semibold text-slate-700">Nuovo profilo</p>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                placeholder="Nome"
+                value={newUserForm.nome}
+                onChange={(e) => setNewUserForm({ ...newUserForm, nome: e.target.value })}
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+              <select
+                value={newUserForm.ruolo}
+                onChange={(e) => setNewUserForm({ ...newUserForm, ruolo: e.target.value })}
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              >
+                {RUOLI.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={4}
+                placeholder="PIN 4 cifre"
+                value={newUserForm.pin}
+                onChange={(e) =>
+                  setNewUserForm({ ...newUserForm, pin: e.target.value.replace(/\D/g, '') })
+                }
+                className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm tracking-widest"
+              />
+              <input
+                type="color"
+                value={newUserForm.colore}
+                onChange={(e) => setNewUserForm({ ...newUserForm, colore: e.target.value })}
+                className="w-12 h-[38px] rounded-xl border border-slate-300 p-1 cursor-pointer"
+              />
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
+              >
+                Aggiungi
+              </button>
+            </div>
+          </form>
+        </div>
+
+        {/* Gruppi */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-sm">
+          <h2 className="text-base font-bold text-slate-900">Gruppi & Membri</h2>
+          <div className="space-y-3">
+            {groups.map((grp) => (
+              <div key={grp.id} className="p-3 rounded-xl border border-slate-200 space-y-2">
+                <div className="font-semibold text-sm text-slate-900">{grp.nome}</div>
+                <div className="flex flex-wrap gap-2">
+                  {users.map((u) => {
+                    const checked = (grp.membri_ids || []).includes(u.id);
+                    return (
+                      <label
+                        key={u.id}
+                        className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg border cursor-pointer ${
+                          checked ? 'bg-blue-50 border-blue-300 text-blue-800 font-medium' : 'border-slate-200 text-slate-600'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => handleToggleGroupMember(grp.id, u.id)}
+                          className="hidden"
+                        />
+                        <span>{u.nome}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <form onSubmit={handleAddGroup} className="flex gap-2">
+            <input
+              type="text"
+              placeholder="Nome nuovo gruppo..."
+              value={newGroupName}
+              onChange={(e) => setNewGroupName(e.target.value)}
+              className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+            >
+              Crea gruppo
+            </button>
+          </form>
+        </div>
+
+        {/* Tipologie / Categorie */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-sm">
+          <h2 className="text-base font-bold text-slate-900">Tipologie</h2>
+          <div className="flex flex-wrap gap-2">
+            {categories.map((cat) => (
+              <span
+                key={cat.id}
+                className="text-xs font-medium px-3 py-1 rounded-full text-white"
+                style={{ backgroundColor: cat.colore || '#10B981' }}
+              >
+                {cat.nome}
+              </span>
+            ))}
+          </div>
+
+          <form onSubmit={handleAddCategory} className="flex gap-2">
+            <input
+              type="text"
+              placeholder="Nuova tipologia..."
+              value={newCategoryForm.nome}
+              onChange={(e) => setNewCategoryForm({ ...newCategoryForm, nome: e.target.value })}
+              className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+            <input
+              type="color"
+              value={newCategoryForm.colore}
+              onChange={(e) => setNewCategoryForm({ ...newCategoryForm, colore: e.target.value })}
+              className="w-12 h-[38px] rounded-xl border border-slate-300 p-1 cursor-pointer"
+            />
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
+            >
+              Aggiungi
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  // ============================================================================
+  // LAYOUT PRINCIPALE APPLICAZIONE
   // ============================================================================
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 pb-16">
-      {/* Topbar */}
+    <div className="min-h-screen bg-slate-50 text-slate-900 pb-12">
+      {/* Header */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
         <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center font-bold shadow-sm">
+            <div className="w-9 h-9 rounded-xl bg-blue-600 text-white font-bold flex items-center justify-center shadow-sm">
               ✓
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h1 className="text-lg font-bold tracking-tight">Family ToDo</h1>
+                <span className="font-bold text-base text-slate-900">Family ToDo</span>
                 <span
-                  className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
+                  className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
                     syncStatus === 'synced'
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                       : syncStatus === 'syncing'
-                      ? 'bg-blue-50 text-blue-700 border-blue-200'
-                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                        ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                        : 'bg-amber-50 text-amber-800 border border-amber-200'
                   }`}
                 >
                   {syncStatus === 'synced'
                     ? 'Sincronizzato'
                     : syncStatus === 'syncing'
-                    ? 'Sync...'
-                    : 'Offline / Locale'}
+                      ? 'Sync...'
+                      : 'Offline / Locale'}
                 </span>
               </div>
-              <p className="text-xs text-slate-500">
-                Profilo: <strong className="text-slate-700">{currentUser.nome}</strong> ({currentUser.ruolo || 'Membro'})
-              </p>
+              <div className="text-xs text-slate-500">
+                Profilo: <strong className="text-slate-700">{currentUser.nome}</strong> ({currentUser.ruolo})
+              </div>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            {apiUrl && (
+            {isLocalOnlySession && (
               <button
                 type="button"
-                onClick={syncFromCloud}
-                className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                title="Sincronizza ora con il server"
+                onClick={handleSwitchProfile}
+                className="px-3 py-1.5 rounded-xl bg-amber-100 text-amber-900 text-xs font-semibold hover:bg-amber-200"
               >
-                ↻ Sync
+                Collega al Cloud
               </button>
             )}
             <button
               type="button"
               onClick={handleSwitchProfile}
-              className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
               Cambia profilo
             </button>
             <button
               type="button"
-              onClick={openNewTaskModal}
+              onClick={() => setEditingTask(createEmptyTask(currentUser.id, categories[0]?.id))}
               className="px-3.5 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 shadow-sm"
             >
               + Nuova
@@ -1284,7 +1819,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Navigazione Schede */}
+        {/* Navigazione schede */}
         <nav className="max-w-6xl mx-auto px-4 flex gap-1 overflow-x-auto border-t border-slate-100">
           {[
             { id: 'dashboard', label: 'Dashboard' },
@@ -1309,654 +1844,468 @@ export default function App() {
         </nav>
       </header>
 
-      {/* Toast notifiche */}
-      {toast && (
-        <div className="fixed bottom-4 right-4 z-50 max-w-sm">
+      {/* Contenuto principale */}
+      <main className="max-w-6xl mx-auto px-4 pt-5 space-y-4">
+        {toast && (
           <div
-            className={`rounded-xl px-4 py-3 text-xs font-semibold shadow-lg border ${
+            className={`rounded-xl px-4 py-2.5 text-xs font-medium shadow-sm ${
               toast.type === 'error'
-                ? 'bg-rose-600 text-white border-rose-700'
+                ? 'bg-rose-50 text-rose-700 border border-rose-200'
                 : toast.type === 'warning'
-                ? 'bg-amber-500 text-white border-amber-600'
-                : 'bg-slate-900 text-white border-slate-800'
+                  ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                  : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
             }`}
           >
             {toast.message}
           </div>
-        </div>
-      )}
+        )}
 
-      <main className="max-w-6xl mx-auto px-4 pt-5 space-y-5">
-        {/* ====================================================================
-            SCHEDA 1: DASHBOARD
-        ==================================================================== */}
-        {activeTab === 'dashboard' && (
+        {activeTab === 'calendario' ? (
+          renderCalendarView()
+        ) : activeTab === 'impostazioni' ? (
+          renderSettingsView()
+        ) : (
           <>
             {/* KPI */}
             <div className="grid grid-cols-3 gap-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setFilterStato('ATTIVE');
-                  setFilterSoloMie(false);
-                }}
-                className="bg-white rounded-2xl border border-slate-200 p-4 text-left hover:border-rose-300 transition"
-              >
+              <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-sm">
                 <div className="text-xs font-medium text-slate-500">Scadute</div>
-                <div className="text-2xl font-bold text-rose-600 mt-1">{kpi.scadute}</div>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setFilterStato('ATTIVE');
-                  setFilterSoloMie(false);
-                }}
-                className="bg-white rounded-2xl border border-slate-200 p-4 text-left hover:border-blue-300 transition"
-              >
+                <div className="text-2xl font-bold text-rose-600 mt-0.5">{kpi.scadute}</div>
+              </div>
+              <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-sm">
                 <div className="text-xs font-medium text-slate-500">Oggi</div>
-                <div className="text-2xl font-bold text-blue-600 mt-1">{kpi.oggi}</div>
-              </button>
-              <button
-                type="button"
-                onClick={() => setFilterSoloMie((prev) => !prev)}
-                className={`rounded-2xl border p-4 text-left transition ${
-                  filterSoloMie
-                    ? 'bg-blue-50 border-blue-400'
-                    : 'bg-white border-slate-200 hover:border-slate-300'
-                }`}
-              >
+                <div className="text-2xl font-bold text-blue-600 mt-0.5">{kpi.oggi}</div>
+              </div>
+              <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-sm">
                 <div className="text-xs font-medium text-slate-500">Mie attive</div>
-                <div className="text-2xl font-bold text-slate-900 mt-1">{kpi.mie}</div>
-              </button>
+                <div className="text-2xl font-bold text-slate-900 mt-0.5">{kpi.mie}</div>
+              </div>
             </div>
 
-            {/* Inserimento Rapido + Dettatura */}
-            <form
-              onSubmit={handleQuickAdd}
-              className="bg-white rounded-2xl border border-slate-200 p-3 flex items-center gap-2 shadow-xs"
-            >
-              <input
-                type="text"
-                value={quickTitle}
-                onChange={(e) => setQuickTitle(e.target.value)}
-                placeholder="Inserimento rapido (es. Comprare latte #spesa @Giulia)..."
-                className="flex-1 bg-transparent px-2.5 py-1.5 text-sm focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() =>
-                  startVoiceDictation((text) =>
-                    setQuickTitle((prev) => (prev ? `${prev} ${text}` : text))
-                  )
-                }
-                className="px-3 py-2 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 text-sm"
-                title="Dettatura vocale"
+            {/* Inserimento rapido */}
+            {activeTab !== 'cestino' && (
+              <form
+                onSubmit={handleQuickAdd}
+                className="bg-white rounded-2xl border border-slate-200 p-3 shadow-sm flex items-center gap-2"
               >
-                🎤
-              </button>
-              <button
-                type="submit"
-                className="px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800"
-              >
-                Aggiungi
-              </button>
-            </form>
+                <input
+                  type="text"
+                  value={quickTitle}
+                  onChange={(e) => setQuickTitle(e.target.value)}
+                  placeholder="Inserimento rapido (es. Comprare latte #spesa @Giulia)..."
+                  className="flex-1 rounded-xl border border-slate-200 px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    startVoiceDictation((txt) =>
+                      setQuickTitle((prev) => (prev ? `${prev} ${txt}` : txt))
+                    )
+                  }
+                  title="Dettatura vocale"
+                  className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-sm"
+                >
+                  🎤
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800"
+                >
+                  Aggiungi
+                </button>
+              </form>
+            )}
 
-            {/* Barra Filtri */}
-            <div className="bg-white rounded-2xl border border-slate-200 p-3 flex flex-wrap items-center gap-2">
+            {/* Barra filtri */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-3 shadow-sm flex flex-wrap items-center gap-2">
               <input
-                type="text"
+                type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Cerca titolo, note, #tag..."
-                className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs flex-1 min-w-[170px]"
+                className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs min-w-[180px] flex-1"
               />
-              <select
-                value={filterStato}
-                onChange={(e) => setFilterStato(e.target.value)}
-                className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs bg-white"
-              >
-                <option value="ATTIVE">Stato: Attive</option>
-                <option value="TUTTE">Stato: Tutte</option>
-                {STATI.map((st) => (
-                  <option key={st} value={st}>
-                    {st}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={filterGruppo}
-                onChange={(e) => setFilterGruppo(e.target.value)}
-                className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs bg-white"
-              >
-                <option value="TUTTI">Tutti i gruppi</option>
-                {groups.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {g.nome}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={filterTipologia}
-                onChange={(e) => setFilterTipologia(e.target.value)}
-                className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs bg-white"
-              >
-                <option value="TUTTE">Tutte le tipologie</option>
-                {categories.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.nome}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value)}
-                className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs bg-white"
-              >
-                <option value="scadenza">Ordina: Scadenza</option>
-                <option value="priorita">Ordina: Priorità</option>
-                <option value="titolo">Ordina: Titolo</option>
-              </select>
+
+              {activeTab !== 'cestino' && (
+                <>
+                  <select
+                    value={filterStato}
+                    onChange={(e) => setFilterStato(e.target.value)}
+                    className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs bg-white"
+                  >
+                    <option value="ATTIVE">Stato: Attive</option>
+                    <option value="TUTTE">Stato: Tutte</option>
+                    {STATI.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={filterGruppo}
+                    onChange={(e) => setFilterGruppo(e.target.value)}
+                    className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs bg-white"
+                  >
+                    <option value="TUTTI">Tutti i gruppi</option>
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.nome}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={filterTipologia}
+                    onChange={(e) => setFilterTipologia(e.target.value)}
+                    className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs bg-white"
+                  >
+                    <option value="TUTTE">Tutte le tipologie</option>
+                    {categories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.nome}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value)}
+                    className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs bg-white"
+                  >
+                    <option value="scadenza">Ordina: Scadenza</option>
+                    <option value="priorita">Ordina: Priorità</option>
+                    <option value="titolo">Ordina: Titolo</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={() => setFilterSoloMie((v) => !v)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-medium border ${
+                      filterSoloMie
+                        ? 'bg-blue-50 border-blue-300 text-blue-700'
+                        : 'bg-white border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    Solo mie
+                  </button>
+                </>
+              )}
+
               <button
                 type="button"
                 onClick={() => setCompactView((v) => !v)}
-                className={`px-3 py-1.5 rounded-xl border text-xs font-semibold ${
-                  compactView
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                }`}
+                className="px-3 py-1.5 rounded-xl text-xs font-medium border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
               >
-                Compatta
+                {compactView ? 'Estesa' : 'Compatta'}
               </button>
             </div>
 
-            {/* Lista Attività */}
-            <div className="space-y-3">
-              {visibleTasks.length === 0 ? (
-                <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-                  Nessuna attività trovata con i filtri attivi.
-                </div>
-              ) : (
-                visibleTasks.map((task) => {
-                  const grp = groups.find((g) => g.id === task.gruppo_id);
-                  const cat = categories.find((c) => c.id === task.tipologia_id);
-                  const creator = users.find((u) => u.id === task.creatore_id);
-                  const taskAtts = attachments.filter((a) => a.task_id === task.id);
-                  const isTimerRunning = activeTimerTaskId === task.id;
-                  const isDone = task.stato === 'Completata';
-
-                  return (
-                    <div
-                      key={task.id}
-                      className={`bg-white rounded-2xl border border-slate-200 border-l-4 border-l-blue-600 transition ${
-                        compactView ? 'p-3' : 'p-4'
-                      } space-y-2.5`}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex items-start gap-3 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={isDone}
-                            onChange={() =>
-                              isDone
-                                ? persistTask({ ...task, stato: 'Aperta', completata_at: null })
-                                : handleCompleteTask(task)
-                            }
-                            className="mt-1 w-4 h-4 rounded border-slate-300 text-blue-600 cursor-pointer"
-                          />
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span
-                                className={`text-sm font-bold ${
-                                  isDone ? 'line-through text-slate-400' : 'text-slate-900'
-                                }`}
-                              >
-                                {task.titolo}
-                              </span>
-                              <span
-                                className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
-                                  STATO_STYLES[task.stato] || STATO_STYLES.Aperta
-                                }`}
-                              >
-                                {task.stato}
-                              </span>
-                              <span
-                                className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
-                                  PRIORITA_STYLES[task.priorita] || PRIORITA_STYLES.Media
-                                }`}
-                              >
-                                {task.priorita}
-                              </span>
-                              {task.visibilita === 'Privata' ? (
-                                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
-                                  🔒 Privata
-                                </span>
-                              ) : (
-                                grp && (
-                                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700">
-                                    👥 {grp.nome}
-                                  </span>
-                                )
-                              )}
-                              {cat && (
-                                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                                  {cat.nome}
-                                </span>
-                              )}
-                              {task.data_scadenza && (
-                                <span className="text-[11px] font-medium text-slate-600">
-                                  📅 {task.data_scadenza}
-                                  {task.ora_scadenza ? ` ${task.ora_scadenza}` : ''}
-                                </span>
-                              )}
-                              {task.ricorrenza?.tipo && task.ricorrenza.tipo !== 'nessuna' && (
-                                <span className="text-[11px] font-medium text-purple-700 bg-purple-50 px-2 py-0.5 rounded-full">
-                                  🔁 {task.ricorrenza.tipo}
-                                </span>
-                              )}
-                            </div>
-
-                            {!compactView && task.note && (
-                              <p className="text-xs text-slate-600 mt-1 whitespace-pre-line">
-                                {task.note}
-                              </p>
-                            )}
-
-                            {!compactView && (task.tag || []).length > 0 && (
-                              <div className="flex flex-wrap gap-1.5 mt-1.5">
-                                {task.tag.map((tg) => (
-                                  <span
-                                    key={tg}
-                                    className="text-[11px] text-blue-600 bg-blue-50 px-2 py-0.5 rounded-md"
-                                  >
-                                    #{tg}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Sotto-attività */}
-                      {!compactView && (task.sottoattivita || []).length > 0 && (
-                        <div className="pl-7 space-y-1">
-                          {task.sottoattivita.map((sub) => (
-                            <label
-                              key={sub.id}
-                              className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={Boolean(sub.done)}
-                                onChange={() => handleToggleSubtask(task, sub.id)}
-                                className="rounded border-slate-300"
-                              />
-                              <span className={sub.done ? 'line-through text-slate-400' : ''}>
-                                {sub.titolo}
-                              </span>
-                            </label>
-                          ))}
-                        </div>
-                      )}
-
-                      {/* Allegati immagine & audio */}
-                      {!compactView && taskAtts.length > 0 && (
-                        <div className="pl-7 flex flex-wrap gap-2 pt-1">
-                          {taskAtts.map((att) =>
-                            att.tipo === 'image' ? (
-                              <button
-                                key={att.id}
-                                type="button"
-                                onClick={() => setLightboxMedia(att)}
-                                className="group relative rounded-xl overflow-hidden border border-slate-200 w-16 h-16"
-                              >
-                                <img
-                                  src={att.data_url}
-                                  alt={att.nome_file}
-                                  className="w-full h-full object-cover"
-                                />
-                              </button>
-                            ) : (
-                              <div
-                                key={att.id}
-                                className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5"
-                              >
-                                <span className="text-[11px] font-medium text-slate-700">
-                                  {att.nome_file}
-                                </span>
-                                <audio controls src={att.data_url} className="h-7 max-w-[180px]" />
-                              </div>
-                            )
-                          )}
-                        </div>
-                      )}
-
-                      {/* Footer Azioni */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs text-slate-500">
-                        <div>
-                          Da: <strong className="text-slate-700">{creator?.nome || 'Membro'}</strong>
-                          {(task.tempo_impiegato_sec || 0) > 0 && (
-                            <span className="ml-2 font-mono text-[11px] text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md">
-                              ⏱ {formatDuration(task.tempo_impiegato_sec)}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setActiveTimerTaskId((cur) => (cur === task.id ? null : task.id))
-                            }
-                            className={`px-2.5 py-1 rounded-lg border text-xs font-medium ${
-                              isTimerRunning
-                                ? 'bg-amber-50 text-amber-800 border-amber-300'
-                                : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                            }`}
-                          >
-                            {isTimerRunning ? '⏸ Pausa' : '▶ Timer'}
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => toggleAudioRecording(task.id)}
-                            className={`px-2.5 py-1 rounded-lg border text-xs font-medium ${
-                              isRecordingAudio
-                                ? 'bg-rose-50 text-rose-700 border-rose-300'
-                                : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                            }`}
-                          >
-                            🎤 Audio
-                          </button>
-
-                          <label className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
-                            📷 Foto
-                            <input
-                              type="file"
-                              accept="image/*"
-                              capture="environment"
-                              onChange={(e) => handleImageUpload(e, task.id)}
-                              className="hidden"
-                            />
-                          </label>
-
-                          <button
-                            type="button"
-                            onClick={() => handleDuplicateTask(task)}
-                            className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                          >
-                            Duplica
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setEditingTask({ ...task })}
-                            className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                          >
-                            Modifica
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handleMoveToTrash(task)}
-                            className="px-2 py-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                            title="Sposta nel cestino"
-                          >
-                            🗑
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </>
-        )}
-
-        {/* ====================================================================
-            SCHEDA 2: PIANIFICAZIONE
-        ==================================================================== */}
-        {activeTab === 'pianificazione' && (
-          <div className="grid md:grid-cols-3 gap-4">
-            {[
-              {
-                title: 'Scadute / In ritardo',
-                items: visibleTasks.filter((t) => t.data_scadenza && t.data_scadenza < todayISO()),
-              },
-              {
-                title: 'In programma oggi',
-                items: visibleTasks.filter((t) => t.data_scadenza === todayISO()),
-              },
-              {
-                title: 'Prossime / Senza data',
-                items: visibleTasks.filter(
-                  (t) => !t.data_scadenza || t.data_scadenza > todayISO()
-                ),
-              },
-            ].map((col) => (
-              <div
-                key={col.title}
-                className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3"
-              >
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-bold text-slate-800">{col.title}</h2>
-                  <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                    {col.items.length}
-                  </span>
-                </div>
-                <div className="space-y-2">
-                  {col.items.length === 0 ? (
-                    <p className="text-xs text-slate-400">Nessuna attività</p>
-                  ) : (
-                    col.items.map((item) => (
-                      <div
-                        key={item.id}
-                        onClick={() => setEditingTask({ ...item })}
-                        className="p-3 rounded-xl border border-slate-200 hover:border-blue-300 cursor-pointer bg-slate-50/50"
-                      >
-                        <div className="text-xs font-bold text-slate-800">{item.titolo}</div>
-                        <div className="flex items-center justify-between mt-1 text-[11px] text-slate-500">
-                          <span>{item.data_scadenza || 'Senza data'}</span>
-                          <span>{item.priorita}</span>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* ====================================================================
-            SCHEDA 3: CALENDARIO
-        ==================================================================== */}
-        {activeTab === 'calendario' && (
-          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCalendarCursor((d) =>
-                      calendarMode === 'month'
-                        ? new Date(d.getFullYear(), d.getMonth() - 1, 1)
-                        : new Date(d.getFullYear(), d.getMonth(), d.getDate() - 7)
-                    )
-                  }
-                  className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold hover:bg-slate-50"
-                >
-                  ← Precedente
-                </button>
-                <h2 className="text-sm font-bold text-slate-800 px-2">
-                  {calendarCursor.toLocaleDateString('it-IT', {
-                    month: 'long',
-                    year: 'numeric',
-                  })}
-                </h2>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCalendarCursor((d) =>
-                      calendarMode === 'month'
-                        ? new Date(d.getFullYear(), d.getMonth() + 1, 1)
-                        : new Date(d.getFullYear(), d.getMonth(), d.getDate() + 7)
-                    )
-                  }
-                  className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold hover:bg-slate-50"
-                >
-                  Successivo →
-                </button>
-              </div>
-
-              <div className="flex gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setCalendarMode('month')}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold border ${
-                    calendarMode === 'month'
-                      ? 'bg-slate-900 text-white border-slate-900'
-                      : 'border-slate-200 text-slate-700'
-                  }`}
-                >
-                  Mese
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCalendarMode('week')}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold border ${
-                    calendarMode === 'week'
-                      ? 'bg-slate-900 text-white border-slate-900'
-                      : 'border-slate-200 text-slate-700'
-                  }`}
-                >
-                  Settimana
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-7 gap-1.5 text-center text-[11px] font-semibold text-slate-500">
-              {['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'].map((day) => (
-                <div key={day} className="py-1">
-                  {day}
-                </div>
-              ))}
-            </div>
-
-            <div className="grid grid-cols-7 gap-1.5">
-              {calendarDays.map(({ iso, inMonth }) => {
-                const dayTasks = tasks.filter(
-                  (t) => canUserViewTask(t) && !t.eliminata_at && t.data_scadenza === iso
-                );
-                const isToday = iso === todayISO();
-                return (
-                  <div
-                    key={iso}
-                    className={`min-h-[86px] rounded-xl border p-1.5 text-left ${
-                      isToday
-                        ? 'border-blue-500 bg-blue-50/40'
-                        : inMonth
-                        ? 'border-slate-200 bg-white'
-                        : 'border-slate-100 bg-slate-50/70 opacity-60'
-                    }`}
-                  >
-                    <div className="text-[11px] font-semibold text-slate-700 mb-1">
-                      {iso.slice(8, 10)}
-                    </div>
-                    <div className="space-y-1">
-                      {dayTasks.map((dt) => (
-                        <button
-                          key={dt.id}
-                          type="button"
-                          onClick={() => setEditingTask({ ...dt })}
-                          className="w-full text-left truncate text-[10px] font-medium px-1.5 py-0.5 rounded bg-blue-100 text-blue-900 hover:bg-blue-200"
-                        >
-                          {dt.ora_scadenza ? `${dt.ora_scadenza} ` : ''}
-                          {dt.titolo}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* ====================================================================
-            SCHEDA 4: CESTINO
-        ==================================================================== */}
-        {activeTab === 'cestino' && (
-          <div className="space-y-3">
+            {/* Lista attività */}
             {visibleTasks.length === 0 ? (
-              <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-                Il cestino è vuoto.
+              <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500 shadow-sm">
+                Nessuna attività trovata con i filtri selezionati.
               </div>
             ) : (
-              visibleTasks.map((task) => (
-                <div
-                  key={task.id}
-                  className="bg-white rounded-2xl border border-slate-200 p-4 flex items-center justify-between gap-3"
-                >
-                  <div>
-                    <div className="text-sm font-bold text-slate-800">{task.titolo}</div>
-                    <div className="text-xs text-slate-500">
-                      Eliminata il {new Date(task.eliminata_at).toLocaleString('it-IT')}
-                    </div>
-                  </div>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleRestoreFromTrash(task)}
-                      className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
-                    >
-                      Ripristina
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handlePermanentDelete(task.id)}
-                      className="px-3 py-1.5 rounded-xl border border-rose-200 text-rose-600 text-xs font-semibold hover:bg-rose-50"
-                    >
-                      Elimina per sempre
-                    </button>
-                  </div>
-                </div>
-              ))
+              <div className="space-y-2.5">{visibleTasks.map((t) => renderTaskCard(t))}</div>
             )}
-          </div>
+          </>
         )}
+      </main>
 
-        {/* ====================================================================
-            SCHEDA 5: IMPOSTAZIONI
-        ==================================================================== */}
-        {activeTab === 'impostazioni' && (
-          <div className="grid md:grid-cols-2 gap-4">
-            {/* Connessione Backend & Pulizia Media */}
-            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
-              <h2 className="text-sm font-bold text-slate-900">Sincronizzazione Cloud & Media</h2>
-              <form onSubmit={handleSaveApiUrl} className="space-y-2">
-                <label className="block text-xs font-semibold text-slate-600">
-                  URL Backend API (Render / Node)
-                </label>
+      {/* Modale Creazione / Modifica Attività */}
+      {editingTask && (
+        <div className="fixed inset-0 z-40 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-xl p-5 space-y-4 shadow-xl my-auto">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-slate-900">
+                {tasks.some((t) => t.id === editingTask.id) ? 'Modifica attività' : 'Nuova attività'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setEditingTask(null)}
+                className="text-slate-400 hover:text-slate-700 text-lg font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Titolo</label>
                 <div className="flex gap-2">
                   <input
-                    type="url"
-                    value={apiUrl}
-                    onChange={(e) => setApiUrl(e.target.value)}
-                    placeholder="https://todo-app-api-i7po.onrender.com"
-                    className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                    type="text"
+                    value={editingTask.titolo}
+                    onChange={(e) => setEditingTask({ ...editingTask, titolo: e.target.value })}
+                    placeholder="Titolo attività..."
+                    className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
                   />
                   <button
-                    type="submit"
-                    className="px-3.5 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
+                    type="button"
+                    onClick={() =>
+                      startVoiceDictation((txt) =>
+                        setEditingTask((prev) => ({
+                          ...prev,
+                          titolo: prev.titolo ? `${prev.titolo} ${txt}` : txt,
+                        }))
+                      )
+                    }
+                    className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-sm"
                   >
-                    Salva
+                    🎤
                   </button>
                 </div>
-              </form>
+              </div>
 
-              <div className="pt-2 border-t border-slate-100 space-y-2">
-                <label className="flex items-center justify-between text-xs font-semibold text-slate-700">
-                  <span>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Note</label>
+                <textarea
+                  rows={2}
+                  value={editingTask.note || ''}
+                  onChange={(e) => setEditingTask({ ...editingTask, note: e.target.value })}
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Stato</label>
+                  <select
+                    value={editingTask.stato}
+                    onChange={(e) => setEditingTask({ ...editingTask, stato: e.target.value })}
+                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
+                  >
+                    {STATI.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Priorità</label>
+                  <select
+                    value={editingTask.priorita}
+                    onChange={(e) => setEditingTask({ ...editingTask, priorita: e.target.value })}
+                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
+                  >
+                    {PRIORITA.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Visibilità</label>
+                  <select
+                    value={editingTask.visibilita || 'Pubblica'}
+                    onChange={(e) => setEditingTask({ ...editingTask, visibilita: e.target.value })}
+                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
+                  >
+                    <option value="Pubblica">Pubblica</option>
+                    <option value="Privata">Privata</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Scadenza</label>
+                  <input
+                    type="date"
+                    value={editingTask.data_scadenza || ''}
+                    onChange={(e) => setEditingTask({ ...editingTask, data_scadenza: e.target.value })}
+                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Gruppo</label>
+                  <select
+                    value={editingTask.gruppo_id || 'grp_family'}
+                    onChange={(e) => setEditingTask({ ...editingTask, gruppo_id: e.target.value })}
+                    disabled={editingTask.visibilita === 'Privata'}
+                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm disabled:bg-slate-100"
+                  >
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.nome}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Tipologia</label>
+                  <select
+                    value={editingTask.tipologia_id || ''}
+                    onChange={(e) => setEditingTask({ ...editingTask, tipologia_id: e.target.value || null })}
+                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
+                  >
+                    {categories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.nome}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Ricorrenza */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Ricorrenza</label>
+                  <select
+                    value={editingTask.ricorrenza?.tipo || 'nessuna'}
+                    onChange={(e) =>
+                      setEditingTask({
+                        ...editingTask,
+                        ricorrenza: { ...(editingTask.ricorrenza || { intervallo: 1 }), tipo: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
+                  >
+                    <option value="nessuna">Nessuna</option>
+                    <option value="giornaliera">Giornaliera</option>
+                    <option value="settimanale">Settimanale</option>
+                    <option value="mensile">Mensile</option>
+                    <option value="annuale">Annuale</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Intervallo</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={editingTask.ricorrenza?.intervallo || 1}
+                    onChange={(e) =>
+                      setEditingTask({
+                        ...editingTask,
+                        ricorrenza: {
+                          ...(editingTask.ricorrenza || { tipo: 'nessuna' }),
+                          intervallo: Math.max(1, Number(e.target.value) || 1),
+                        },
+                      })
+                    }
+                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
+                  />
+                </div>
+              </div>
+
+              {/* Sotto-attività */}
+              <div className="space-y-2 border-t border-slate-100 pt-3">
+                <label className="block text-xs font-semibold text-slate-700">Sotto-attività</label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newSubtaskTitle}
+                    onChange={(e) => setNewSubtaskTitle(e.target.value)}
+                    placeholder="Aggiungi sotto-attività..."
+                    className="flex-1 rounded-xl border border-slate-300 px-3 py-1.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newSubtaskTitle.trim()) return;
+                      const nextSubs = [
+                        ...(editingTask.sottoattivita || []),
+                        { id: `sub_${Date.now()}`, titolo: newSubtaskTitle.trim(), done: false },
+                      ];
+                      setEditingTask({ ...editingTask, sottoattivita: nextSubs });
+                      setNewSubtaskTitle('');
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-slate-800 text-white text-xs font-semibold"
+                  >
+                    +
+                  </button>
+                </div>
+                {(editingTask.sottoattivita || []).map((s) => (
+                  <div key={s.id} className="flex items-center justify-between text-xs py-1">
+                    <span className={s.done ? 'line-through text-slate-400' : ''}>{s.titolo}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditingTask({
+                          ...editingTask,
+                          sottoattivita: (editingTask.sottoattivita || []).filter((item) => item.id !== s.id),
+                        })
+                      }
+                      className="text-rose-600"
+                    >
+                      Rimuovi
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {/* Allegati */}
+              <div className="flex items-center justify-between border-t border-slate-100 pt-3">
+                <label className="text-xs font-semibold text-blue-600 cursor-pointer hover:underline">
+                  + Allega foto / file
+                  <input
+                    type="file"
+                    accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.txt"
+                    onChange={(e) => handleFileAttachment(editingTask.id, e)}
+                    className="hidden"
+                  />
+                </label>
+                <span className="text-xs text-slate-400">
+                  {attachments.filter((a) => a.task_id === editingTask.id).length} allegati
+                </span>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setEditingTask(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700"
+              >
+                Annulla
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!editingTask.titolo.trim()) {
+                    showToast('Inserisci un titolo per l’attività', 'error');
+                    return;
+                  }
+                  await persistTask(editingTask);
+                  setEditingTask(null);
+                  showToast('Attività salvata', 'success');
+                }}
+                className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
+              >
+                Salva attività
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Lightbox immagini */}
+      {lightboxMedia && (
+        <div
+          onClick={() => setLightboxMedia(null)}
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+        >
+          <div onClick={(e) => e.stopPropagation()} className="max-w-3xl w-full space-y-2">
+            <div className="flex items-center justify-between text-white text-xs">
+              <span>{lightboxMedia.nome_file}</span>
+              <button type="button" onClick={() => setLightboxMedia(null)} className="px-2 py-1 rounded bg-white/10">
+                Chiudi ✕
+              </button>
+            </div>
+            <img
+              src={lightboxMedia.data_url}
+              alt={lightboxMedia.nome_file}
+              className="w-full max-h-[80vh] object-contain rounded-xl bg-black"
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
