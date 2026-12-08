@@ -3,7 +3,8 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 // ============================================================================
 // CONFIGURAZIONE E COSTANTI
 // ============================================================================
-const DEFAULT_API_URL = import.meta?.env?.VITE_API_URL || '';
+const RENDER_API_FALLBACK = 'https://todo-app-api-i7po.onrender.com';
+const DEFAULT_API_URL = (import.meta?.env?.VITE_API_URL || RENDER_API_FALLBACK).trim();
 const DB_NAME = 'todo_family_pwa_db';
 const DB_VERSION = 1;
 const SESSION_KEY = 'todo_family_session_v1';
@@ -50,7 +51,11 @@ async function saveLocalState(payload) {
     const tx = db.transaction('state', 'readwrite');
     tx.objectStore('state').put({ key: 'app_data', value: payload, updatedAt: Date.now() });
   } catch {
-    localStorage.setItem('todo_family_fallback_v1', JSON.stringify(payload));
+    try {
+      localStorage.setItem('todo_family_fallback_v1', JSON.stringify(payload));
+    } catch {
+      // Ignora errori di quota storage
+    }
   }
 }
 
@@ -64,8 +69,12 @@ async function loadLocalState() {
       req.onerror = () => resolve(null);
     });
   } catch {
-    const raw = localStorage.getItem('todo_family_fallback_v1');
-    return raw ? JSON.parse(raw) : null;
+    try {
+      const raw = localStorage.getItem('todo_family_fallback_v1');
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -74,12 +83,6 @@ async function loadLocalState() {
 // ============================================================================
 function todayISO() {
   return new Date().toISOString().slice(0, 10);
-}
-
-function addDaysISO(dateStr, days) {
-  const base = dateStr ? new Date(`${dateStr}T12:00:00`) : new Date();
-  base.setDate(base.getDate() + days);
-  return base.toISOString().slice(0, 10);
 }
 
 function computeNextRecurrenceDate(currentDate, ricorrenza) {
@@ -127,19 +130,48 @@ function compressImageFile(file, maxWidth = 1280, quality = 0.78) {
   });
 }
 
+function formatDuration(sec = 0) {
+  const s = Math.max(0, Number(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h ${m}m ${rem}s`;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
 // ============================================================================
 // COMPONENTE PRINCIPALE
 // ============================================================================
 export default function App() {
   // --- Configurazione API & Sessione ---
-  const [apiUrl, setApiUrl] = useState(() => localStorage.getItem(API_URL_KEY) || DEFAULT_API_URL);
+  const [apiUrl, setApiUrl] = useState(() => {
+    const envUrl = import.meta?.env?.VITE_API_URL?.trim();
+    if (envUrl) {
+      localStorage.setItem(API_URL_KEY, envUrl);
+      return envUrl;
+    }
+    const saved = localStorage.getItem(API_URL_KEY)?.trim();
+    return saved || DEFAULT_API_URL;
+  });
+
   const [session, setSession] = useState(() => {
     try {
-      return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
+      const parsed = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
+      // Se avevamo una sessione puramente locale ma ora c'è un URL API remoto, forza il login cloud
+      const activeApi =
+        import.meta?.env?.VITE_API_URL?.trim() ||
+        localStorage.getItem(API_URL_KEY)?.trim() ||
+        DEFAULT_API_URL;
+      if (parsed?.token === 'local-token' && activeApi) {
+        localStorage.removeItem(SESSION_KEY);
+        return null;
+      }
+      return parsed;
     } catch {
       return null;
     }
   });
+
   const [syncStatus, setSyncStatus] = useState('offline'); // 'synced' | 'syncing' | 'offline'
 
   // --- Stati Schermata Login (Codice Famiglia + Profilo + PIN) ---
@@ -180,8 +212,15 @@ export default function App() {
   // Inserimento rapido & Modale attività
   const [quickTitle, setQuickTitle] = useState('');
   const [editingTask, setEditingTask] = useState(null);
+  const [newSubtaskText, setNewSubtaskText] = useState('');
+  const [newCommentText, setNewCommentText] = useState('');
   const [lightboxMedia, setLightboxMedia] = useState(null);
   const [toast, setToast] = useState(null);
+
+  // Gestione utenti/gruppi/categorie in Impostazioni
+  const [newUserForm, setNewUserForm] = useState({ nome: '', ruolo: 'Membro', pin: '', colore: '#0EA5E9' });
+  const [newGroupName, setNewGroupName] = useState('');
+  const [newCategoryForm, setNewCategoryForm] = useState({ nome: '', colore: '#8B5CF6' });
 
   // Focus Timer
   const [activeTimerTaskId, setActiveTimerTaskId] = useState(null);
@@ -190,7 +229,7 @@ export default function App() {
   const [calendarMode, setCalendarMode] = useState('month'); // 'month' | 'week'
   const [calendarCursor, setCalendarCursor] = useState(() => new Date());
 
-  // Registrazione Audio & Dettatura
+  // Registrazione Audio
   const [isRecordingAudio, setIsRecordingAudio] = useState(false);
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
@@ -201,9 +240,10 @@ export default function App() {
   );
 
   function showToast(message, type = 'info') {
-    setToast({ message, type, id: Date.now() });
+    const id = Date.now();
+    setToast({ message, type, id });
     setTimeout(() => {
-      setToast((prev) => (prev && Date.now() - prev.id >= 3400 ? null : prev));
+      setToast((prev) => (prev && prev.id === id ? null : prev));
     }, 3500);
   }
 
@@ -211,20 +251,19 @@ export default function App() {
   // WRAPPER CHIAMATE API CON RINNOVO AUTOMATICO TOKEN JWT
   // ============================================================================
   async function apiFetch(path, options = {}) {
-    const base = (apiUrl || '').replace(/\/$/, '');
+    const base = (apiUrl || '').trim().replace(/\/$/, '');
     if (!base) throw new Error('API_NOT_CONFIGURED');
 
     const headers = {
       'Content-Type': 'application/json',
       ...(options.headers || {}),
     };
-    if (session?.token) {
+    if (session?.token && session.token !== 'local-token') {
       headers.Authorization = `Bearer ${session.token}`;
     }
 
     const res = await fetch(`${base}${path}`, { ...options, headers });
 
-    // Intercetta il token rinnovato silenziosamente dal server (prima della scadenza dei 60gg)
     const refreshedToken = res.headers.get('X-Refreshed-Token');
     if (refreshedToken && session) {
       const updatedSession = { ...session, token: refreshedToken };
@@ -232,8 +271,7 @@ export default function App() {
       localStorage.setItem(SESSION_KEY, JSON.stringify(updatedSession));
     }
 
-    if (res.status === 401 && session?.token) {
-      // Sessione scaduta dopo 60 giorni di inattività: richiede nuovamente il PIN
+    if (res.status === 401 && session?.token && session.token !== 'local-token') {
       const savedCode = session.inviteCode || '';
       setSession(null);
       localStorage.removeItem(SESSION_KEY);
@@ -266,7 +304,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!session?.token) return;
+    if (!session?.token) {
+      setSyncStatus('offline');
+      return;
+    }
     syncFromCloud();
   }, [session?.token, apiUrl]);
 
@@ -278,14 +319,21 @@ export default function App() {
     setSyncStatus('syncing');
     try {
       const data = await apiFetch('/api/sync');
-      setUsers(data.users || []);
-      setGroups(data.groups || []);
-      setCategories(data.categories || []);
-      setTasks(data.tasks || []);
-      setAttachments(data.attachments || []);
+      if (data.users?.length) setUsers(data.users);
+      if (data.groups?.length) setGroups(data.groups);
+      if (data.categories?.length) setCategories(data.categories);
+      if (Array.isArray(data.tasks)) setTasks(data.tasks);
+      if (Array.isArray(data.attachments)) setAttachments(data.attachments);
       if (data.mediaCleanup) setMediaCleanup(data.mediaCleanup);
       setSyncStatus('synced');
-      await saveLocalState(data);
+      await saveLocalState({
+        users: data.users || users,
+        groups: data.groups || groups,
+        categories: data.categories || categories,
+        tasks: data.tasks || tasks,
+        attachments: data.attachments || attachments,
+        mediaCleanup: data.mediaCleanup || mediaCleanup,
+      });
     } catch (err) {
       if (err.message !== 'SESSION_EXPIRED') {
         setSyncStatus('offline');
@@ -293,13 +341,11 @@ export default function App() {
     }
   }
 
-  // Salvataggio locale automatico ad ogni variazione
   useEffect(() => {
     if (!session) return;
     saveLocalState({ users, groups, categories, tasks, attachments, mediaCleanup });
   }, [users, groups, categories, tasks, attachments, mediaCleanup, session]);
 
-  // Pulizia automatica locale foto/video scaduti dopo N giorni dalla chiusura
   useEffect(() => {
     if (!mediaCleanup?.enabled || attachments.length === 0) return;
     const taskMap = new Map(tasks.map((t) => [t.id, t]));
@@ -314,7 +360,6 @@ export default function App() {
     }
   }, [tasks, attachments, mediaCleanup]);
 
-  // Focus Timer attivo (tick ogni secondo)
   useEffect(() => {
     if (!activeTimerTaskId) return;
     const id = setInterval(() => {
@@ -334,7 +379,10 @@ export default function App() {
   // ============================================================================
   async function handleVerifyInvite(e) {
     e?.preventDefault();
-    if (!inviteCode.trim()) return;
+    if (!inviteCode.trim()) {
+      showToast('Inserisci il Codice Famiglia', 'warning');
+      return;
+    }
     setAuthLoading(true);
     try {
       if (apiUrl) {
@@ -342,15 +390,21 @@ export default function App() {
           method: 'POST',
           body: JSON.stringify({ inviteCode: inviteCode.trim() }),
         });
-        setLoginProfiles(res.profiles || []);
+        const profilesList = res.profiles || [];
+        setLoginProfiles(profilesList);
         setNeedsInitialAdmin(Boolean(res.needsInitialAdmin));
-        if (res.profiles?.length === 1) setSelectedProfileId(res.profiles[0].id);
+        if (profilesList.length > 0) {
+          setSelectedProfileId(profilesList[0].id);
+        }
         setInviteVerified(true);
       } else {
-        // Modalità locale senza server configurato
+        const activeProfiles = users.filter((u) => u.attivo !== false);
         setInviteVerified(true);
-        setLoginProfiles(users);
-        setNeedsInitialAdmin(users.length === 0);
+        setLoginProfiles(activeProfiles);
+        setNeedsInitialAdmin(activeProfiles.length === 0);
+        if (activeProfiles.length > 0) {
+          setSelectedProfileId(activeProfiles[0].id);
+        }
       }
     } catch (err) {
       showToast(err.message || 'Codice famiglia non valido', 'error');
@@ -450,7 +504,11 @@ export default function App() {
     if (code) {
       setInviteCode(code);
       setInviteVerified(true);
-      setLoginProfiles(users.filter((u) => u.attivo !== false));
+      const list = users.filter((u) => u.attivo !== false);
+      setLoginProfiles(list);
+      if (list.length > 0 && !selectedProfileId) {
+        setSelectedProfileId(list[0].id);
+      }
     }
   }
 
@@ -483,7 +541,7 @@ export default function App() {
       return exists ? prev.map((t) => (t.id === normalized.id ? normalized : t)) : [normalized, ...prev];
     });
 
-    if (apiUrl && session?.token) {
+    if (apiUrl && session?.token && session.token !== 'local-token') {
       try {
         await apiFetch('/api/tasks', {
           method: 'POST',
@@ -501,7 +559,6 @@ export default function App() {
     e.preventDefault();
     if (!quickTitle.trim() || !currentUser) return;
 
-    // Parsing rapido: #tag e @nome
     const words = quickTitle.trim().split(/\s+/);
     const tags = [];
     const mentionedIds = [];
@@ -551,12 +608,60 @@ export default function App() {
     showToast('Attività creata', 'success');
   }
 
+  function openNewTaskModal() {
+    if (!currentUser) return;
+    setEditingTask({
+      id: `tsk_${Date.now()}`,
+      titolo: '',
+      note: '',
+      stato: 'Aperta',
+      priorita: 'Media',
+      visibilita: 'Pubblica',
+      gruppo_id: groups[0]?.id || 'grp_family',
+      tipologia_id: categories[0]?.id || null,
+      creatore_id: currentUser.id,
+      assegnatari_ids: [currentUser.id],
+      chiunque_gruppo: false,
+      data_scadenza: todayISO(),
+      ora_scadenza: '',
+      alert_giorni: 0,
+      durata_stimata_min: 0,
+      tempo_impiegato_sec: 0,
+      ricorrenza: { tipo: 'nessuna', intervallo: 1 },
+      sottoattivita: [],
+      tag: [],
+      commenti: [],
+      completata_at: null,
+      eliminata_at: null,
+      created_at: new Date().toISOString(),
+      _isNew: true,
+    });
+  }
+
+  async function handleSaveModalTask(e) {
+    e.preventDefault();
+    if (!editingTask?.titolo?.trim()) {
+      showToast('Inserisci un titolo per l’attività', 'error');
+      return;
+    }
+    const { _isNew, ...cleanTask } = editingTask;
+    await persistTask({
+      ...cleanTask,
+      titolo: cleanTask.titolo.trim(),
+      completata_at:
+        cleanTask.stato === 'Completata' && !cleanTask.completata_at
+          ? new Date().toISOString()
+          : cleanTask.completata_at,
+    });
+    setEditingTask(null);
+    showToast(_isNew ? 'Attività creata' : 'Attività aggiornata', 'success');
+  }
+
   async function handleCompleteTask(task) {
     const nowIso = new Date().toISOString();
     const updated = { ...task, stato: 'Completata', completata_at: nowIso };
     await persistTask(updated);
 
-    // Se è ricorrente, genera automaticamente la nuova occorrenza aperta
     if (task.ricorrenza && task.ricorrenza.tipo && task.ricorrenza.tipo !== 'nessuna') {
       const nextDate = computeNextRecurrenceDate(task.data_scadenza || todayISO(), task.ricorrenza);
       const nextOccurrence = {
@@ -584,7 +689,6 @@ export default function App() {
     const updatedTask = { ...task, sottoattivita: updatedSubs };
     await persistTask(updatedTask);
 
-    // Se tutte le sotto-attività sono spuntate e l'attività non è ancora chiusa, chiedi conferma
     const allDone = updatedSubs.length > 0 && updatedSubs.every((s) => s.done);
     if (allDone && task.stato !== 'Completata') {
       const confirmClose = window.confirm(
@@ -614,6 +718,7 @@ export default function App() {
   }
 
   function handleMoveToTrash(task) {
+    if (activeTimerTaskId === task.id) setActiveTimerTaskId(null);
     persistTask({ ...task, eliminata_at: new Date().toISOString() });
     showToast('Spostata nel cestino', 'info');
   }
@@ -623,9 +728,38 @@ export default function App() {
     showToast('Attività ripristinata', 'success');
   }
 
+  function handlePermanentDelete(taskId) {
+    setTasks((prev) => prev.filter((t) => t.id !== taskId));
+    setAttachments((prev) => prev.filter((a) => a.task_id !== taskId));
+    showToast('Eliminata definitivamente', 'info');
+  }
+
   // ============================================================================
-  // DETTATURA VOCALE E REGISTRAZIONE AUDIO
+  // ALLEGATI IMMAGINI, DETTATURA VOCALE E REGISTRAZIONE AUDIO
   // ============================================================================
+  async function handleImageUpload(e, taskId) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressImageFile(file);
+      const newAtt = {
+        id: `att_${Date.now()}`,
+        task_id: taskId,
+        tipo: 'image',
+        nome_file: file.name.replace(/\.[^/.]+$/, '.jpg'),
+        mime_type: compressed.mimeType,
+        dimensione_byte: compressed.size,
+        data_url: compressed.dataUrl,
+        created_at: new Date().toISOString(),
+      };
+      setAttachments((prev) => [...prev, newAtt]);
+      showToast('Foto allegata e compressa', 'success');
+    } catch {
+      showToast('Errore durante il caricamento immagine', 'error');
+    }
+    e.target.value = '';
+  }
+
   function startVoiceDictation(onResult) {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
@@ -638,6 +772,9 @@ export default function App() {
     recognition.onresult = (event) => {
       const transcript = event.results[0][0].transcript;
       onResult(transcript);
+    };
+    recognition.onerror = () => {
+      showToast('Errore durante il riconoscimento vocale', 'error');
     };
     recognition.start();
     showToast('Parla ora...', 'info');
@@ -679,7 +816,7 @@ export default function App() {
       mediaRecorderRef.current = recorder;
       recorder.start();
       setIsRecordingAudio(true);
-      showToast('Registrazione audio avviata...', 'info');
+      showToast('Registrazione audio avviata (clicca ancora per fermare)', 'info');
     } catch {
       showToast('Permesso microfono negato o non disponibile', 'error');
     }
@@ -689,7 +826,6 @@ export default function App() {
   // FILTRI, KPI E ORDINAMENTO ATTIVITÀ VISIBILI
   // ============================================================================
   const visibleTasks = useMemo(() => {
-    const today = todayISO();
     return tasks
       .filter((t) => canUserViewTask(t))
       .filter((t) => (activeTab === 'cestino' ? Boolean(t.eliminata_at) : !t.eliminata_at))
@@ -740,7 +876,13 @@ export default function App() {
 
   const kpi = useMemo(() => {
     const today = todayISO();
-    const active = tasks.filter((t) => canUserViewTask(t) && !t.eliminata_at && t.stato !== 'Completata' && t.stato !== 'Annullata');
+    const active = tasks.filter(
+      (t) =>
+        canUserViewTask(t) &&
+        !t.eliminata_at &&
+        t.stato !== 'Completata' &&
+        t.stato !== 'Annullata'
+    );
     return {
       scadute: active.filter((t) => t.data_scadenza && t.data_scadenza < today).length,
       oggi: active.filter((t) => t.data_scadenza === today).length,
@@ -750,8 +892,86 @@ export default function App() {
   }, [tasks, currentUser, groups]);
 
   // ============================================================================
-  // BACKUP JSON EXPORT / IMPORT
+  // GESTIONE IMPOSTAZIONI (API URL, MEMBRI, GRUPPI, CATEGORIE, BACKUP JSON)
   // ============================================================================
+  function handleSaveApiUrl(e) {
+    e.preventDefault();
+    const cleaned = (apiUrl || '').trim().replace(/\/$/, '');
+    setApiUrl(cleaned);
+    localStorage.setItem(API_URL_KEY, cleaned);
+    showToast(cleaned ? `URL API salvato: ${cleaned}` : 'Modalità locale attivata', 'success');
+    if (cleaned && session?.token && session.token !== 'local-token') {
+      syncFromCloud();
+    }
+  }
+
+  function handleAddMember(e) {
+    e.preventDefault();
+    if (!newUserForm.nome.trim() || !/^\d{4}$/.test(newUserForm.pin)) {
+      showToast('Inserisci nome e PIN di 4 cifre', 'error');
+      return;
+    }
+    const created = {
+      id: `usr_${Date.now()}`,
+      nome: newUserForm.nome.trim(),
+      ruolo: newUserForm.ruolo,
+      colore: newUserForm.colore,
+      pinLocal: newUserForm.pin,
+      attivo: true,
+    };
+    setUsers((prev) => [...prev, created]);
+    setGroups((prev) =>
+      prev.map((g, idx) =>
+        idx === 0 || (created.ruolo !== 'Ragazzo' && g.id === 'grp_adulti')
+          ? { ...g, membri_ids: Array.from(new Set([...(g.membri_ids || []), created.id])) }
+          : g
+      )
+    );
+    setNewUserForm({ nome: '', ruolo: 'Membro', pin: '', colore: '#0EA5E9' });
+    showToast(`Profilo ${created.nome} aggiunto`, 'success');
+  }
+
+  function handleAddGroup(e) {
+    e.preventDefault();
+    if (!newGroupName.trim()) return;
+    const grp = {
+      id: `grp_${Date.now()}`,
+      nome: newGroupName.trim(),
+      is_system: false,
+      membri_ids: currentUser ? [currentUser.id] : [],
+    };
+    setGroups((prev) => [...prev, grp]);
+    setNewGroupName('');
+    showToast(`Gruppo "${grp.nome}" creato`, 'success');
+  }
+
+  function toggleGroupMember(groupId, userId) {
+    setGroups((prev) =>
+      prev.map((g) => {
+        if (g.id !== groupId) return g;
+        const exists = (g.membri_ids || []).includes(userId);
+        return {
+          ...g,
+          membri_ids: exists ? g.membri_ids.filter((id) => id !== userId) : [...(g.membri_ids || []), userId],
+        };
+      })
+    );
+  }
+
+  function handleAddCategory(e) {
+    e.preventDefault();
+    if (!newCategoryForm.nome.trim()) return;
+    const cat = {
+      id: `cat_${Date.now()}`,
+      nome: newCategoryForm.nome.trim(),
+      colore: newCategoryForm.colore,
+      icona: 'tag',
+    };
+    setCategories((prev) => [...prev, cat]);
+    setNewCategoryForm({ nome: '', colore: '#8B5CF6' });
+    showToast(`Tipologia "${cat.nome}" aggiunta`, 'success');
+  }
+
   function handleExportJSON() {
     const payload = {
       exportedAt: new Date().toISOString(),
@@ -791,7 +1011,40 @@ export default function App() {
       }
     };
     reader.readAsText(file);
+    e.target.value = '';
   }
+
+  // ============================================================================
+  // CALENDARIO (MESE / SETTIMANA)
+  // ============================================================================
+  const calendarDays = useMemo(() => {
+    const base = new Date(calendarCursor.getFullYear(), calendarCursor.getMonth(), calendarCursor.getDate());
+    if (calendarMode === 'week') {
+      const dayOfWeek = (base.getDay() + 6) % 7; // 0 = Lun
+      const monday = new Date(base);
+      monday.setDate(base.getDate() - dayOfWeek);
+      return Array.from({ length: 7 }, (_, i) => {
+        const d = new Date(monday);
+        d.setDate(monday.getDate() + i);
+        return { date: d, iso: d.toISOString().slice(0, 10), inMonth: true };
+      });
+    }
+
+    const firstOfMonth = new Date(base.getFullYear(), base.getMonth(), 1);
+    const startOffset = (firstOfMonth.getDay() + 6) % 7;
+    const gridStart = new Date(firstOfMonth);
+    gridStart.setDate(firstOfMonth.getDate() - startOffset);
+
+    return Array.from({ length: 42 }, (_, i) => {
+      const d = new Date(gridStart);
+      d.setDate(gridStart.getDate() + i);
+      return {
+        date: d,
+        iso: d.toISOString().slice(0, 10),
+        inMonth: d.getMonth() === base.getMonth(),
+      };
+    });
+  }, [calendarCursor, calendarMode]);
 
   // ============================================================================
   // SCHERMATA DI ACCESSO (CODICE FAMIGLIA + SELEZIONE PROFILO + PIN 4 CIFRE)
@@ -806,9 +1059,11 @@ export default function App() {
             </div>
             <h1 className="text-2xl font-bold text-slate-900">Family ToDo PWA</h1>
             <p className="text-sm text-slate-500">Organizzazione familiare e collaborativa</p>
+            {apiUrl && (
+              <p className="text-[11px] text-slate-400 truncate">Server: {apiUrl}</p>
+            )}
           </div>
 
-          {/* Step 1: Codice Famiglia */}
           <form onSubmit={handleVerifyInvite} className="space-y-2">
             <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500">
               Codice Famiglia / Spazio
@@ -817,7 +1072,10 @@ export default function App() {
               <input
                 type="text"
                 value={inviteCode}
-                onChange={(e) => setInviteCode(e.target.value)}
+                onChange={(e) => {
+                  setInviteCode(e.target.value);
+                  if (inviteVerified) setInviteVerified(false);
+                }}
                 placeholder="Es. CASA-2026"
                 className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
@@ -826,26 +1084,25 @@ export default function App() {
                 disabled={authLoading}
                 className="px-4 py-2.5 rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 disabled:opacity-50"
               >
-                Verifica
+                {authLoading ? '...' : 'Verifica'}
               </button>
             </div>
           </form>
 
-          {/* Step 2A: Setup Primo Admin se DB vuoto */}
           {inviteVerified && needsInitialAdmin && (
             <form onSubmit={handleInitialAdminSetup} className="space-y-4 pt-2 border-t border-slate-100">
-              <div className="p-3 rounded-xl bg-blue-50 text-blue-800 text-xs">
-                Nessun profilo presente: crea il primo profilo <strong>Amministratore</strong>.
+              <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 text-xs text-blue-800">
+                Spazio verificato. Configura il primo profilo <strong>Admin</strong> con un PIN a 4 cifre.
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Tuo Nome</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Nome Admin</label>
                 <input
                   type="text"
                   required
                   value={adminSetupForm.nome}
                   onChange={(e) => setAdminSetupForm({ ...adminSetupForm, nome: e.target.value })}
-                  placeholder="Es. Marco"
-                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm"
+                  placeholder="Es. Luca"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                 />
               </div>
               <div className="grid grid-cols-2 gap-3">
@@ -858,60 +1115,61 @@ export default function App() {
                     required
                     value={adminSetupForm.pin}
                     onChange={(e) =>
-                      setAdminSetupForm({ ...adminSetupForm, pin: e.target.value.replace(/\D/g, '') })
+                      setAdminSetupForm({ ...adminSetupForm, pin: e.target.value.replace(/\D/g, '').slice(0, 4) })
                     }
-                    placeholder="••••"
-                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-center tracking-widest font-bold"
+                    placeholder="1234"
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm tracking-widest"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">Colore Profilo</label>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Colore</label>
                   <input
                     type="color"
                     value={adminSetupForm.colore}
                     onChange={(e) => setAdminSetupForm({ ...adminSetupForm, colore: e.target.value })}
-                    className="w-full h-10 rounded-xl border border-slate-300 cursor-pointer"
+                    className="w-full h-[38px] rounded-xl border border-slate-300 px-1 py-0.5 cursor-pointer"
                   />
                 </div>
               </div>
               <button
                 type="submit"
                 disabled={authLoading}
-                className="w-full py-3 rounded-xl bg-blue-600 text-white font-semibold text-sm hover:bg-blue-700 shadow"
+                className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 disabled:opacity-50"
               >
-                Crea Admin ed Entra
+                {authLoading ? 'Creazione...' : 'Crea Profilo Admin'}
               </button>
             </form>
           )}
 
-          {/* Step 2B: Selezione Profilo + PIN 4 cifre */}
           {inviteVerified && !needsInitialAdmin && (
             <form onSubmit={handleLoginPin} className="space-y-4 pt-2 border-t border-slate-100">
               <div>
                 <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
-                  Chi sei?
+                  Seleziona Profilo
                 </label>
-                <div className="grid grid-cols-2 gap-2.5">
-                  {loginProfiles.map((p) => {
-                    const selected = selectedProfileId === p.id;
+                <div className="grid grid-cols-2 gap-2 max-h-44 overflow-y-auto">
+                  {loginProfiles.map((prof) => {
+                    const active = selectedProfileId === prof.id;
                     return (
                       <button
                         type="button"
-                        key={p.id}
-                        onClick={() => setSelectedProfileId(p.id)}
-                        className={`flex items-center gap-2.5 p-3 rounded-xl border text-left transition ${
-                          selected
-                            ? 'border-blue-600 bg-blue-50/70 ring-2 ring-blue-500/30'
+                        key={prof.id}
+                        onClick={() => setSelectedProfileId(prof.id)}
+                        className={`flex items-center gap-2.5 p-2.5 rounded-xl border text-left transition ${
+                          active
+                            ? 'border-blue-600 bg-blue-50 ring-2 ring-blue-200'
                             : 'border-slate-200 hover:bg-slate-50'
                         }`}
                       >
                         <span
-                          className="w-4 h-4 rounded-full shrink-0"
-                          style={{ backgroundColor: p.colore || '#3B82F6' }}
-                        />
+                          className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shrink-0"
+                          style={{ backgroundColor: prof.colore || '#2563EB' }}
+                        >
+                          {prof.nome?.slice(0, 2).toUpperCase()}
+                        </span>
                         <div className="min-w-0">
-                          <div className="text-sm font-semibold text-slate-900 truncate">{p.nome}</div>
-                          <div className="text-[11px] text-slate-500">{p.ruolo}</div>
+                          <div className="text-sm font-semibold text-slate-800 truncate">{prof.nome}</div>
+                          <div className="text-[11px] text-slate-500">{prof.ruolo || 'Membro'}</div>
                         </div>
                       </button>
                     );
@@ -919,233 +1177,239 @@ export default function App() {
                 </div>
               </div>
 
-              {selectedProfileId && (
-                <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
-                    PIN a 4 cifre
-                  </label>
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={4}
-                    autoFocus
-                    value={pinInput}
-                    onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ''))}
-                    placeholder="••••"
-                    className="w-full rounded-xl border border-slate-300 px-4 py-3 text-center text-xl tracking-[0.6em] font-bold focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  />
-                </div>
-              )}
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">PIN (4 cifre)</label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={4}
+                  required
+                  value={pinInput}
+                  onChange={(e) => setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                  placeholder="••••"
+                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-center text-lg tracking-[0.5em] font-bold focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
 
               <button
                 type="submit"
-                disabled={authLoading || !selectedProfileId || pinInput.length !== 4}
-                className="w-full py-3 rounded-xl bg-blue-600 text-white font-semibold text-sm hover:bg-blue-700 disabled:opacity-40 shadow"
+                disabled={authLoading}
+                className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 disabled:opacity-50"
               >
-                Entra (Sessione 60 giorni)
+                {authLoading ? 'Accesso...' : 'Entra'}
               </button>
             </form>
           )}
 
-          {/* Configurazione rapida URL Backend Render */}
-          <details className="text-xs text-slate-500 pt-2 border-t border-slate-100">
-            <summary className="cursor-pointer font-medium hover:text-slate-700">
-              Configurazione Server API (Render / Neon)
-            </summary>
-            <div className="mt-2 space-y-2">
-              <input
-                type="url"
-                value={apiUrl}
-                onChange={(e) => {
-                  setApiUrl(e.target.value);
-                  localStorage.setItem(API_URL_KEY, e.target.value);
-                }}
-                placeholder="https://tuo-backend.onrender.com (vuoto = solo locale)"
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
-              />
+          {toast && (
+            <div
+              className={`rounded-xl px-3.5 py-2.5 text-xs font-medium border ${
+                toast.type === 'error'
+                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                  : toast.type === 'warning'
+                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+              }`}
+            >
+              {toast.message}
             </div>
-          </details>
+          )}
         </div>
-
-        {toast && (
-          <div className="fixed bottom-4 right-4 bg-slate-900 text-white text-sm px-4 py-2.5 rounded-xl shadow-lg">
-            {toast.message}
-          </div>
-        )}
       </div>
     );
   }
 
   // ============================================================================
-  // INTERFACCIA PRINCIPALE DELL'APPLICAZIONE
+  // INTERFACCIA PRINCIPALE GESTIONALE PWA
   // ============================================================================
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 pb-20 md:pb-6">
-      {/* HEADER SUPERIORE */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200 px-4 py-3">
-        <div className="max-w-6xl mx-auto flex items-center justify-between gap-3">
+    <div className="min-h-screen bg-slate-50 text-slate-900 pb-16">
+      {/* Topbar */}
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
+        <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <span
-              className="w-3.5 h-8 rounded-full"
-              style={{ backgroundColor: currentUser.colore || '#2563EB' }}
-            />
+            <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center font-bold shadow-sm">
+              ✓
+            </div>
             <div>
               <div className="flex items-center gap-2">
-                <h1 className="font-bold text-base sm:text-lg text-slate-900">Family ToDo</h1>
+                <h1 className="text-lg font-bold tracking-tight">Family ToDo</h1>
                 <span
-                  className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
+                  className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
                     syncStatus === 'synced'
-                      ? 'bg-emerald-50 text-emerald-700'
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                       : syncStatus === 'syncing'
-                      ? 'bg-blue-50 text-blue-700'
-                      : 'bg-amber-50 text-amber-700'
+                      ? 'bg-blue-50 text-blue-700 border-blue-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
                   }`}
                 >
                   {syncStatus === 'synced'
-                    ? 'Cloud OK'
+                    ? 'Sincronizzato'
                     : syncStatus === 'syncing'
                     ? 'Sync...'
                     : 'Offline / Locale'}
                 </span>
               </div>
               <p className="text-xs text-slate-500">
-                Profilo: <strong>{currentUser.nome}</strong> ({currentUser.ruolo})
+                Profilo: <strong className="text-slate-700">{currentUser.nome}</strong> ({currentUser.ruolo || 'Membro'})
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
+            {apiUrl && (
+              <button
+                type="button"
+                onClick={syncFromCloud}
+                className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                title="Sincronizza ora con il server"
+              >
+                ↻ Sync
+              </button>
+            )}
             <button
+              type="button"
               onClick={handleSwitchProfile}
-              className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+              className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
               Cambia profilo
             </button>
             <button
-              onClick={() =>
-                setEditingTask({
-                  id: `tsk_${Date.now()}`,
-                  titolo: '',
-                  note: '',
-                  stato: 'Aperta',
-                  priorita: 'Media',
-                  visibilita: 'Pubblica',
-                  gruppo_id: 'grp_family',
-                  tipologia_id: categories[0]?.id || '',
-                  creatore_id: currentUser.id,
-                  assegnatari_ids: [currentUser.id],
-                  chiunque_gruppo: false,
-                  data_scadenza: todayISO(),
-                  ora_scadenza: '',
-                  alert_giorni: 0,
-                  durata_stimata_min: 0,
-                  tempo_impiegato_sec: 0,
-                  ricorrenza: { tipo: 'nessuna', intervallo: 1 },
-                  sottoattivita: [],
-                  tag: [],
-                  commenti: [],
-                })
-              }
-              className="px-3.5 py-2 rounded-xl bg-blue-600 text-white text-xs sm:text-sm font-semibold hover:bg-blue-700 shadow-sm"
+              type="button"
+              onClick={openNewTaskModal}
+              className="px-3.5 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 shadow-sm"
             >
               + Nuova
             </button>
           </div>
         </div>
-      </header>
 
-      {/* LAYOUT PRINCIPALE */}
-      <div className="max-w-6xl mx-auto px-4 pt-4 grid grid-cols-1 md:grid-cols-[220px_1fr] gap-5">
-        {/* SIDEBAR DESKTOP */}
-        <aside className="hidden md:flex flex-col gap-1.5">
+        {/* Navigazione Schede */}
+        <nav className="max-w-6xl mx-auto px-4 flex gap-1 overflow-x-auto border-t border-slate-100">
           {[
             { id: 'dashboard', label: 'Dashboard' },
             { id: 'pianificazione', label: 'Pianificazione' },
             { id: 'calendario', label: 'Calendario' },
             { id: 'cestino', label: `Cestino (${kpi.cestino})` },
-            { id: 'impostazioni', label: 'Impostazioni & Admin' },
-          ].map((item) => (
+            { id: 'impostazioni', label: 'Impostazioni' },
+          ].map((tab) => (
             <button
-              key={item.id}
-              onClick={() => setActiveTab(item.id)}
-              className={`px-3.5 py-2.5 rounded-xl text-left text-sm font-semibold transition ${
-                activeTab === item.id
-                  ? 'bg-blue-600 text-white shadow-sm'
-                  : 'text-slate-700 hover:bg-white'
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap transition ${
+                activeTab === tab.id
+                  ? 'border-blue-600 text-blue-600'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
-              {item.label}
+              {tab.label}
             </button>
           ))}
-        </aside>
+        </nav>
+      </header>
 
-        {/* CONTENUTO CENTRALE */}
-        <main className="space-y-4">
-          {/* KPI RAPIDI */}
-          {(activeTab === 'dashboard' || activeTab === 'pianificazione') && (
-            <div className="grid grid-cols-3 gap-2.5">
+      {/* Toast notifiche */}
+      {toast && (
+        <div className="fixed bottom-4 right-4 z-50 max-w-sm">
+          <div
+            className={`rounded-xl px-4 py-3 text-xs font-semibold shadow-lg border ${
+              toast.type === 'error'
+                ? 'bg-rose-600 text-white border-rose-700'
+                : toast.type === 'warning'
+                ? 'bg-amber-500 text-white border-amber-600'
+                : 'bg-slate-900 text-white border-slate-800'
+            }`}
+          >
+            {toast.message}
+          </div>
+        </div>
+      )}
+
+      <main className="max-w-6xl mx-auto px-4 pt-5 space-y-5">
+        {/* ====================================================================
+            SCHEDA 1: DASHBOARD
+        ==================================================================== */}
+        {activeTab === 'dashboard' && (
+          <>
+            {/* KPI */}
+            <div className="grid grid-cols-3 gap-3">
               <button
-                onClick={() => setFilterStato('ATTIVE')}
-                className="bg-white p-3 rounded-2xl border border-slate-200 text-left hover:border-rose-300"
+                type="button"
+                onClick={() => {
+                  setFilterStato('ATTIVE');
+                  setFilterSoloMie(false);
+                }}
+                className="bg-white rounded-2xl border border-slate-200 p-4 text-left hover:border-rose-300 transition"
               >
-                <div className="text-xs text-slate-500">Scadute</div>
-                <div className="text-xl font-bold text-rose-600">{kpi.scadute}</div>
+                <div className="text-xs font-medium text-slate-500">Scadute</div>
+                <div className="text-2xl font-bold text-rose-600 mt-1">{kpi.scadute}</div>
               </button>
               <button
-                onClick={() => setFilterStato('ATTIVE')}
-                className="bg-white p-3 rounded-2xl border border-slate-200 text-left hover:border-blue-300"
+                type="button"
+                onClick={() => {
+                  setFilterStato('ATTIVE');
+                  setFilterSoloMie(false);
+                }}
+                className="bg-white rounded-2xl border border-slate-200 p-4 text-left hover:border-blue-300 transition"
               >
-                <div className="text-xs text-slate-500">Oggi</div>
-                <div className="text-xl font-bold text-blue-600">{kpi.oggi}</div>
+                <div className="text-xs font-medium text-slate-500">Oggi</div>
+                <div className="text-2xl font-bold text-blue-600 mt-1">{kpi.oggi}</div>
               </button>
               <button
-                onClick={() => setFilterSoloMie((v) => !v)}
-                className={`p-3 rounded-2xl border text-left transition ${
-                  filterSoloMie ? 'bg-blue-50 border-blue-400' : 'bg-white border-slate-200'
+                type="button"
+                onClick={() => setFilterSoloMie((prev) => !prev)}
+                className={`rounded-2xl border p-4 text-left transition ${
+                  filterSoloMie
+                    ? 'bg-blue-50 border-blue-400'
+                    : 'bg-white border-slate-200 hover:border-slate-300'
                 }`}
               >
-                <div className="text-xs text-slate-500">Mie attive</div>
-                <div className="text-xl font-bold text-slate-900">{kpi.mie}</div>
+                <div className="text-xs font-medium text-slate-500">Mie attive</div>
+                <div className="text-2xl font-bold text-slate-900 mt-1">{kpi.mie}</div>
               </button>
             </div>
-          )}
 
-          {/* BARRA INSERIMENTO RAPIDO + DETTATURA */}
-          {activeTab === 'dashboard' && (
-            <form onSubmit={handleQuickAdd} className="flex gap-2">
+            {/* Inserimento Rapido + Dettatura */}
+            <form
+              onSubmit={handleQuickAdd}
+              className="bg-white rounded-2xl border border-slate-200 p-3 flex items-center gap-2 shadow-xs"
+            >
               <input
                 type="text"
                 value={quickTitle}
                 onChange={(e) => setQuickTitle(e.target.value)}
                 placeholder="Inserimento rapido (es. Comprare latte #spesa @Giulia)..."
-                className="flex-1 bg-white rounded-2xl border border-slate-200 px-4 py-3 text-sm shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                className="flex-1 bg-transparent px-2.5 py-1.5 text-sm focus:outline-none"
               />
               <button
                 type="button"
-                onClick={() => startVoiceDictation((txt) => setQuickTitle((p) => `${p} ${txt}`.trim()))}
+                onClick={() =>
+                  startVoiceDictation((text) =>
+                    setQuickTitle((prev) => (prev ? `${prev} ${text}` : text))
+                  )
+                }
+                className="px-3 py-2 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 text-sm"
                 title="Dettatura vocale"
-                className="px-3.5 py-3 rounded-2xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-100"
               >
                 🎤
               </button>
               <button
                 type="submit"
-                className="px-5 py-3 rounded-2xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800"
+                className="px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800"
               >
                 Aggiungi
               </button>
             </form>
-          )}
 
-          {/* FILTRI E ORDINAMENTO */}
-          {(activeTab === 'dashboard' || activeTab === 'pianificazione') && (
-            <div className="bg-white p-3 rounded-2xl border border-slate-200 flex flex-wrap items-center gap-2">
+            {/* Barra Filtri */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-3 flex flex-wrap items-center gap-2">
               <input
-                type="search"
+                type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Cerca titolo, note, #tag..."
-                className="flex-1 min-w-[160px] rounded-xl border border-slate-200 px-3 py-1.5 text-xs"
+                className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs flex-1 min-w-[170px]"
               />
               <select
                 value={filterStato}
@@ -1154,9 +1418,9 @@ export default function App() {
               >
                 <option value="ATTIVE">Stato: Attive</option>
                 <option value="TUTTE">Stato: Tutte</option>
-                {STATI.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
+                {STATI.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
                   </option>
                 ))}
               </select>
@@ -1173,6 +1437,18 @@ export default function App() {
                 ))}
               </select>
               <select
+                value={filterTipologia}
+                onChange={(e) => setFilterTipologia(e.target.value)}
+                className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs bg-white"
+              >
+                <option value="TUTTE">Tutte le tipologie</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.nome}
+                  </option>
+                ))}
+              </select>
+              <select
                 value={sortBy}
                 onChange={(e) => setSortBy(e.target.value)}
                 className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs bg-white"
@@ -1184,901 +1460,503 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setCompactView((v) => !v)}
-                className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                className={`px-3 py-1.5 rounded-xl border text-xs font-semibold ${
+                  compactView
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
               >
-                {compactView ? 'Vista estesa' : 'Compatta'}
+                Compatta
               </button>
             </div>
-          )}
 
-          {/* LISTA ATTIVITÀ (DASHBOARD / PIANIFICAZIONE / CESTINO) */}
-          {(activeTab === 'dashboard' || activeTab === 'pianificazione' || activeTab === 'cestino') && (
+            {/* Lista Attività */}
             <div className="space-y-3">
-              {visibleTasks.length === 0 && (
+              {visibleTasks.length === 0 ? (
                 <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-                  Nessuna attività trovata con i filtri attuali.
+                  Nessuna attività trovata con i filtri attivi.
                 </div>
-              )}
+              ) : (
+                visibleTasks.map((task) => {
+                  const grp = groups.find((g) => g.id === task.gruppo_id);
+                  const cat = categories.find((c) => c.id === task.tipologia_id);
+                  const creator = users.find((u) => u.id === task.creatore_id);
+                  const taskAtts = attachments.filter((a) => a.task_id === task.id);
+                  const isTimerRunning = activeTimerTaskId === task.id;
+                  const isDone = task.stato === 'Completata';
 
-              {visibleTasks.map((task) => {
-                const creator = users.find((u) => u.id === task.creatore_id);
-                const group = groups.find((g) => g.id === task.gruppo_id);
-                const category = categories.find((c) => c.id === task.tipologia_id);
-                const taskAttachments = attachments.filter((a) => a.task_id === task.id);
-                const isOverdue =
-                  task.data_scadenza &&
-                  task.data_scadenza < todayISO() &&
-                  task.stato !== 'Completata' &&
-                  task.stato !== 'Annullata';
-
-                return (
-                  <div
-                    key={task.id}
-                    className={`bg-white rounded-2xl border shadow-sm transition overflow-hidden ${
-                      isOverdue ? 'border-rose-300' : 'border-slate-200'
-                    }`}
-                  >
-                    <div className="flex">
-                      {/* Barra colore utente creatore */}
-                      <div
-                        className="w-1.5 shrink-0"
-                        style={{ backgroundColor: creator?.colore || '#3B82F6' }}
-                      />
-
-                      <div className="flex-1 p-3.5 sm:p-4 space-y-2.5">
-                        {/* Riga titolo e badge */}
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-start gap-2.5">
-                            {activeTab !== 'cestino' && (
-                              <input
-                                type="checkbox"
-                                checked={task.stato === 'Completata'}
-                                onChange={() =>
-                                  task.stato === 'Completata'
-                                    ? persistTask({ ...task, stato: 'Aperta', completata_at: null })
-                                    : handleCompleteTask(task)
-                                }
-                                className="mt-1 w-4 h-4 rounded accent-blue-600 cursor-pointer"
-                              />
-                            )}
-                            <div>
-                              <h3
-                                className={`font-semibold text-sm sm:text-base ${
-                                  task.stato === 'Completata'
-                                    ? 'line-through text-slate-400'
-                                    : 'text-slate-900'
+                  return (
+                    <div
+                      key={task.id}
+                      className={`bg-white rounded-2xl border border-slate-200 border-l-4 border-l-blue-600 transition ${
+                        compactView ? 'p-3' : 'p-4'
+                      } space-y-2.5`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-3 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={isDone}
+                            onChange={() =>
+                              isDone
+                                ? persistTask({ ...task, stato: 'Aperta', completata_at: null })
+                                : handleCompleteTask(task)
+                            }
+                            className="mt-1 w-4 h-4 rounded border-slate-300 text-blue-600 cursor-pointer"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`text-sm font-bold ${
+                                  isDone ? 'line-through text-slate-400' : 'text-slate-900'
                                 }`}
                               >
                                 {task.titolo}
-                              </h3>
-                              <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[11px]">
-                                <span
-                                  className={`px-2 py-0.5 rounded-full border font-medium ${
-                                    STATO_STYLES[task.stato] || ''
-                                  }`}
-                                >
-                                  {task.stato}
+                              </span>
+                              <span
+                                className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
+                                  STATO_STYLES[task.stato] || STATO_STYLES.Aperta
+                                }`}
+                              >
+                                {task.stato}
+                              </span>
+                              <span
+                                className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
+                                  PRIORITA_STYLES[task.priorita] || PRIORITA_STYLES.Media
+                                }`}
+                              >
+                                {task.priorita}
+                              </span>
+                              {task.visibilita === 'Privata' ? (
+                                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                                  🔒 Privata
                                 </span>
-                                <span
-                                  className={`px-2 py-0.5 rounded-full border font-medium ${
-                                    PRIORITA_STYLES[task.priorita] || ''
-                                  }`}
-                                >
-                                  {task.priorita}
+                              ) : (
+                                grp && (
+                                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700">
+                                    👥 {grp.nome}
+                                  </span>
+                                )
+                              )}
+                              {cat && (
+                                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                                  {cat.nome}
                                 </span>
-                                {task.visibilita === 'Privata' ? (
-                                  <span className="px-2 py-0.5 rounded-full bg-slate-800 text-white font-medium">
-                                    🔒 Privata
-                                  </span>
-                                ) : (
-                                  <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 font-medium">
-                                    👥 {group?.nome || 'Family'}
-                                  </span>
-                                )}
-                                {category && (
-                                  <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                                    {category.nome}
-                                  </span>
-                                )}
-                                {task.data_scadenza && (
-                                  <span
-                                    className={`font-medium ${
-                                      isOverdue ? 'text-rose-600' : 'text-slate-500'
-                                    }`}
-                                  >
-                                    📅 {task.data_scadenza} {task.ora_scadenza || ''}
-                                  </span>
-                                )}
-                                {task.ricorrenza?.tipo && task.ricorrenza.tipo !== 'nessuna' && (
-                                  <span className="text-indigo-600 font-medium">
-                                    🔁 {task.ricorrenza.tipo}
-                                  </span>
-                                )}
-                              </div>
+                              )}
+                              {task.data_scadenza && (
+                                <span className="text-[11px] font-medium text-slate-600">
+                                  📅 {task.data_scadenza}
+                                  {task.ora_scadenza ? ` ${task.ora_scadenza}` : ''}
+                                </span>
+                              )}
+                              {task.ricorrenza?.tipo && task.ricorrenza.tipo !== 'nessuna' && (
+                                <span className="text-[11px] font-medium text-purple-700 bg-purple-50 px-2 py-0.5 rounded-full">
+                                  🔁 {task.ricorrenza.tipo}
+                                </span>
+                              )}
                             </div>
-                          </div>
-                        </div>
 
-                        {/* Dettagli estesi (nascosti in vista compatta) */}
-                        {!compactView && (
-                          <>
-                            {task.note && <p className="text-xs text-slate-600">{task.note}</p>}
+                            {!compactView && task.note && (
+                              <p className="text-xs text-slate-600 mt-1 whitespace-pre-line">
+                                {task.note}
+                              </p>
+                            )}
 
-                            {/* Sotto-attività con spunta rapida */}
-                            {task.sottoattivita?.length > 0 && (
-                              <div className="pl-2 border-l-2 border-slate-100 space-y-1">
-                                {task.sottoattivita.map((sub) => (
-                                  <label
-                                    key={sub.id}
-                                    className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer"
+                            {!compactView && (task.tag || []).length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 mt-1.5">
+                                {task.tag.map((tg) => (
+                                  <span
+                                    key={tg}
+                                    className="text-[11px] text-blue-600 bg-blue-50 px-2 py-0.5 rounded-md"
                                   >
-                                    <input
-                                      type="checkbox"
-                                      checked={Boolean(sub.done)}
-                                      onChange={() => handleToggleSubtask(task, sub.id)}
-                                      className="rounded accent-blue-600"
-                                    />
-                                    <span className={sub.done ? 'line-through text-slate-400' : ''}>
-                                      {sub.titolo}
-                                    </span>
-                                  </label>
+                                    #{tg}
+                                  </span>
                                 ))}
                               </div>
-                            )}
-
-                            {/* Allegati foto / audio / video */}
-                            {taskAttachments.length > 0 && (
-                              <div className="flex flex-wrap gap-2 pt-1">
-                                {taskAttachments.map((att) =>
-                                  att.tipo === 'image' ? (
-                                    <img
-                                      key={att.id}
-                                      src={att.data_url}
-                                      alt={att.nome_file}
-                                      onClick={() => setLightboxMedia(att)}
-                                      className="w-14 h-14 object-cover rounded-xl border border-slate-200 cursor-pointer hover:opacity-90"
-                                    />
-                                  ) : att.tipo === 'audio' ? (
-                                    <audio
-                                      key={att.id}
-                                      controls
-                                      src={att.data_url}
-                                      className="h-8 max-w-[210px]"
-                                    />
-                                  ) : (
-                                    <span
-                                      key={att.id}
-                                      className="text-xs px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700"
-                                    >
-                                      📎 {att.nome_file}
-                                    </span>
-                                  )
-                                )}
-                              </div>
-                            )}
-                          </>
-                        )}
-
-                        {/* Barra azioni card */}
-                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
-                          <div className="flex items-center gap-2 text-slate-500">
-                            <span>Da: {creator?.nome || 'Utente'}</span>
-                            {task.tempo_impiegato_sec > 0 && (
-                              <span>⏱️ {Math.floor(task.tempo_impiegato_sec / 60)}m</span>
-                            )}
-                          </div>
-
-                          <div className="flex items-center gap-1.5">
-                            {activeTab === 'cestino' ? (
-                              <>
-                                <button
-                                  onClick={() => handleRestoreFromTrash(task)}
-                                  className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-medium"
-                                >
-                                  Ripristina
-                                </button>
-                                <button
-                                  onClick={() =>
-                                    setTasks((prev) => prev.filter((t) => t.id !== task.id))
-                                  }
-                                  className="px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 font-medium"
-                                >
-                                  Elimina def.
-                                </button>
-                              </>
-                            ) : (
-                              <>
-                                <button
-                                  onClick={() =>
-                                    setActiveTimerTaskId((cur) => (cur === task.id ? null : task.id))
-                                  }
-                                  className={`px-2 py-1 rounded-lg border ${
-                                    activeTimerTaskId === task.id
-                                      ? 'bg-amber-50 border-amber-300 text-amber-800 font-semibold'
-                                      : 'border-slate-200 text-slate-600'
-                                  }`}
-                                >
-                                  {activeTimerTaskId === task.id ? '⏸ Timer' : '▶ Timer'}
-                                </button>
-                                <button
-                                  onClick={() => toggleAudioRecording(task.id)}
-                                  className="px-2 py-1 rounded-lg border border-slate-200 text-slate-600"
-                                >
-                                  {isRecordingAudio ? '⏹ Stop' : '🎤 Audio'}
-                                </button>
-                                <button
-                                  onClick={() => handleDuplicateTask(task)}
-                                  className="px-2 py-1 rounded-lg border border-slate-200 text-slate-600"
-                                >
-                                  Duplica
-                                </button>
-                                <button
-                                  onClick={() => setEditingTask(task)}
-                                  className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 font-medium"
-                                >
-                                  Modifica
-                                </button>
-                                <button
-                                  onClick={() => handleMoveToTrash(task)}
-                                  className="px-2 py-1 rounded-lg text-rose-600 hover:bg-rose-50"
-                                >
-                                  🗑️
-                                </button>
-                              </>
                             )}
                           </div>
                         </div>
                       </div>
+
+                      {/* Sotto-attività */}
+                      {!compactView && (task.sottoattivita || []).length > 0 && (
+                        <div className="pl-7 space-y-1">
+                          {task.sottoattivita.map((sub) => (
+                            <label
+                              key={sub.id}
+                              className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={Boolean(sub.done)}
+                                onChange={() => handleToggleSubtask(task, sub.id)}
+                                className="rounded border-slate-300"
+                              />
+                              <span className={sub.done ? 'line-through text-slate-400' : ''}>
+                                {sub.titolo}
+                              </span>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Allegati immagine & audio */}
+                      {!compactView && taskAtts.length > 0 && (
+                        <div className="pl-7 flex flex-wrap gap-2 pt-1">
+                          {taskAtts.map((att) =>
+                            att.tipo === 'image' ? (
+                              <button
+                                key={att.id}
+                                type="button"
+                                onClick={() => setLightboxMedia(att)}
+                                className="group relative rounded-xl overflow-hidden border border-slate-200 w-16 h-16"
+                              >
+                                <img
+                                  src={att.data_url}
+                                  alt={att.nome_file}
+                                  className="w-full h-full object-cover"
+                                />
+                              </button>
+                            ) : (
+                              <div
+                                key={att.id}
+                                className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5"
+                              >
+                                <span className="text-[11px] font-medium text-slate-700">
+                                  {att.nome_file}
+                                </span>
+                                <audio controls src={att.data_url} className="h-7 max-w-[180px]" />
+                              </div>
+                            )
+                          )}
+                        </div>
+                      )}
+
+                      {/* Footer Azioni */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs text-slate-500">
+                        <div>
+                          Da: <strong className="text-slate-700">{creator?.nome || 'Membro'}</strong>
+                          {(task.tempo_impiegato_sec || 0) > 0 && (
+                            <span className="ml-2 font-mono text-[11px] text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md">
+                              ⏱ {formatDuration(task.tempo_impiegato_sec)}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setActiveTimerTaskId((cur) => (cur === task.id ? null : task.id))
+                            }
+                            className={`px-2.5 py-1 rounded-lg border text-xs font-medium ${
+                              isTimerRunning
+                                ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            {isTimerRunning ? '⏸ Pausa' : '▶ Timer'}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => toggleAudioRecording(task.id)}
+                            className={`px-2.5 py-1 rounded-lg border text-xs font-medium ${
+                              isRecordingAudio
+                                ? 'bg-rose-50 text-rose-700 border-rose-300'
+                                : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            🎤 Audio
+                          </button>
+
+                          <label className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
+                            📷 Foto
+                            <input
+                              type="file"
+                              accept="image/*"
+                              capture="environment"
+                              onChange={(e) => handleImageUpload(e, task.id)}
+                              className="hidden"
+                            />
+                          </label>
+
+                          <button
+                            type="button"
+                            onClick={() => handleDuplicateTask(task)}
+                            className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            Duplica
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setEditingTask({ ...task })}
+                            className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            Modifica
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleMoveToTrash(task)}
+                            className="px-2 py-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                            title="Sposta nel cestino"
+                          >
+                            🗑
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </>
+        )}
+
+        {/* ====================================================================
+            SCHEDA 2: PIANIFICAZIONE
+        ==================================================================== */}
+        {activeTab === 'pianificazione' && (
+          <div className="grid md:grid-cols-3 gap-4">
+            {[
+              {
+                title: 'Scadute / In ritardo',
+                items: visibleTasks.filter((t) => t.data_scadenza && t.data_scadenza < todayISO()),
+              },
+              {
+                title: 'In programma oggi',
+                items: visibleTasks.filter((t) => t.data_scadenza === todayISO()),
+              },
+              {
+                title: 'Prossime / Senza data',
+                items: visibleTasks.filter(
+                  (t) => !t.data_scadenza || t.data_scadenza > todayISO()
+                ),
+              },
+            ].map((col) => (
+              <div
+                key={col.title}
+                className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-bold text-slate-800">{col.title}</h2>
+                  <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                    {col.items.length}
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {col.items.length === 0 ? (
+                    <p className="text-xs text-slate-400">Nessuna attività</p>
+                  ) : (
+                    col.items.map((item) => (
+                      <div
+                        key={item.id}
+                        onClick={() => setEditingTask({ ...item })}
+                        className="p-3 rounded-xl border border-slate-200 hover:border-blue-300 cursor-pointer bg-slate-50/50"
+                      >
+                        <div className="text-xs font-bold text-slate-800">{item.titolo}</div>
+                        <div className="flex items-center justify-between mt-1 text-[11px] text-slate-500">
+                          <span>{item.data_scadenza || 'Senza data'}</span>
+                          <span>{item.priorita}</span>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* ====================================================================
+            SCHEDA 3: CALENDARIO
+        ==================================================================== */}
+        {activeTab === 'calendario' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCalendarCursor((d) =>
+                      calendarMode === 'month'
+                        ? new Date(d.getFullYear(), d.getMonth() - 1, 1)
+                        : new Date(d.getFullYear(), d.getMonth(), d.getDate() - 7)
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold hover:bg-slate-50"
+                >
+                  ← Precedente
+                </button>
+                <h2 className="text-sm font-bold text-slate-800 px-2">
+                  {calendarCursor.toLocaleDateString('it-IT', {
+                    month: 'long',
+                    year: 'numeric',
+                  })}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCalendarCursor((d) =>
+                      calendarMode === 'month'
+                        ? new Date(d.getFullYear(), d.getMonth() + 1, 1)
+                        : new Date(d.getFullYear(), d.getMonth(), d.getDate() + 7)
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold hover:bg-slate-50"
+                >
+                  Successivo →
+                </button>
+              </div>
+
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCalendarMode('month')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold border ${
+                    calendarMode === 'month'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'border-slate-200 text-slate-700'
+                  }`}
+                >
+                  Mese
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCalendarMode('week')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold border ${
+                    calendarMode === 'week'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'border-slate-200 text-slate-700'
+                  }`}
+                >
+                  Settimana
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-7 gap-1.5 text-center text-[11px] font-semibold text-slate-500">
+              {['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'].map((day) => (
+                <div key={day} className="py-1">
+                  {day}
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-7 gap-1.5">
+              {calendarDays.map(({ iso, inMonth }) => {
+                const dayTasks = tasks.filter(
+                  (t) => canUserViewTask(t) && !t.eliminata_at && t.data_scadenza === iso
+                );
+                const isToday = iso === todayISO();
+                return (
+                  <div
+                    key={iso}
+                    className={`min-h-[86px] rounded-xl border p-1.5 text-left ${
+                      isToday
+                        ? 'border-blue-500 bg-blue-50/40'
+                        : inMonth
+                        ? 'border-slate-200 bg-white'
+                        : 'border-slate-100 bg-slate-50/70 opacity-60'
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold text-slate-700 mb-1">
+                      {iso.slice(8, 10)}
+                    </div>
+                    <div className="space-y-1">
+                      {dayTasks.map((dt) => (
+                        <button
+                          key={dt.id}
+                          type="button"
+                          onClick={() => setEditingTask({ ...dt })}
+                          className="w-full text-left truncate text-[10px] font-medium px-1.5 py-0.5 rounded bg-blue-100 text-blue-900 hover:bg-blue-200"
+                        >
+                          {dt.ora_scadenza ? `${dt.ora_scadenza} ` : ''}
+                          {dt.titolo}
+                        </button>
+                      ))}
                     </div>
                   </div>
                 );
               })}
             </div>
-          )}
+          </div>
+        )}
 
-          {/* VISTA CALENDARIO MENSILE / SETTIMANALE */}
-          {activeTab === 'calendario' && (
-            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="font-bold text-base">
-                  Calendario ({calendarCursor.toLocaleDateString('it-IT', { month: 'long', year: 'numeric' })})
-                </h2>
-                <div className="flex gap-2">
-                  <button
-                    onClick={() => setCalendarMode((m) => (m === 'month' ? 'week' : 'month'))}
-                    className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold"
-                  >
-                    Vista: {calendarMode === 'month' ? 'Mensile' : 'Settimanale'}
-                  </button>
-                  <button
-                    onClick={() =>
-                      setCalendarCursor(
-                        new Date(calendarCursor.getFullYear(), calendarCursor.getMonth() - 1, 1)
-                      )
-                    }
-                    className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs"
-                  >
-                    ◀
-                  </button>
-                  <button
-                    onClick={() =>
-                      setCalendarCursor(
-                        new Date(calendarCursor.getFullYear(), calendarCursor.getMonth() + 1, 1)
-                      )
-                    }
-                    className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs"
-                  >
-                    ▶
-                  </button>
-                </div>
+        {/* ====================================================================
+            SCHEDA 4: CESTINO
+        ==================================================================== */}
+        {activeTab === 'cestino' && (
+          <div className="space-y-3">
+            {visibleTasks.length === 0 ? (
+              <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+                Il cestino è vuoto.
               </div>
-
-              <div className="grid grid-cols-7 gap-1.5 text-xs">
-                {['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'].map((d) => (
-                  <div key={d} className="font-semibold text-center text-slate-500 py-1">
-                    {d}
-                  </div>
-                ))}
-                {Array.from({ length: calendarMode === 'week' ? 7 : 35 }).map((_, idx) => {
-                  const base = new Date(
-                    calendarCursor.getFullYear(),
-                    calendarCursor.getMonth(),
-                    idx + 1
-                  );
-                  const iso = base.toISOString().slice(0, 10);
-                  const dayTasks = tasks.filter(
-                    (t) => canUserViewTask(t) && !t.eliminata_at && t.data_scadenza === iso
-                  );
-                  return (
-                    <div
-                      key={idx}
-                      onClick={() =>
-                        setEditingTask({
-                          id: `tsk_${Date.now()}`,
-                          titolo: '',
-                          note: '',
-                          stato: 'Aperta',
-                          priorita: 'Media',
-                          visibilita: 'Pubblica',
-                          gruppo_id: 'grp_family',
-                          tipologia_id: categories[0]?.id || '',
-                          creatore_id: currentUser.id,
-                          assegnatari_ids: [currentUser.id],
-                          data_scadenza: iso,
-                          sottoattivita: [],
-                          tag: [],
-                          commenti: [],
-                        })
-                      }
-                      className="min-h-[76px] p-1.5 rounded-xl border border-slate-100 hover:border-blue-300 cursor-pointer bg-slate-50/40"
-                    >
-                      <div className="font-semibold text-slate-600 mb-1">{base.getDate()}</div>
-                      <div className="space-y-1">
-                        {dayTasks.slice(0, 2).map((dt) => (
-                          <div
-                            key={dt.id}
-                            className="truncate px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 text-[10px] font-medium"
-                          >
-                            {dt.titolo}
-                          </div>
-                        ))}
-                        {dayTasks.length > 2 && (
-                          <div className="text-[10px] text-slate-400">+{dayTasks.length - 2} altre</div>
-                        )}
-                      </div>
+            ) : (
+              visibleTasks.map((task) => (
+                <div
+                  key={task.id}
+                  className="bg-white rounded-2xl border border-slate-200 p-4 flex items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="text-sm font-bold text-slate-800">{task.titolo}</div>
+                    <div className="text-xs text-slate-500">
+                      Eliminata il {new Date(task.eliminata_at).toLocaleString('it-IT')}
                     </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* VISTA IMPOSTAZIONI, PULIZIA MEDIA, BACKUP & ADMIN */}
-          {activeTab === 'impostazioni' && (
-            <div className="space-y-4">
-              {/* Regola pulizia automatica foto e video */}
-              <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
-                <h2 className="font-bold text-base">Pulizia automatica Foto e Video</h2>
-                <p className="text-xs text-slate-500">
-                  Elimina automaticamente solo gli allegati foto e video sulle attività{' '}
-                  <strong>Completate</strong> dopo il numero di giorni impostato, mantenendo intatti testo,
-                  note e commenti.
-                </p>
-                <div className="flex flex-wrap items-center gap-3">
-                  <label className="flex items-center gap-2 text-sm font-medium">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(mediaCleanup.enabled)}
-                      onChange={(e) =>
-                        setMediaCleanup({ ...mediaCleanup, enabled: e.target.checked })
-                      }
-                      className="rounded accent-blue-600"
-                    />
-                    Attiva pulizia automatica
-                  </label>
-                  <div className="flex items-center gap-2 text-sm">
-                    <span>Dopo</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={365}
-                      value={mediaCleanup.daysAfterCompletion || 15}
-                      onChange={(e) =>
-                        setMediaCleanup({
-                          ...mediaCleanup,
-                          daysAfterCompletion: Number(e.target.value || 15),
-                        })
-                      }
-                      className="w-20 rounded-xl border border-slate-300 px-2.5 py-1 text-center font-semibold"
-                    />
-                    <span>giorni dalla chiusura</span>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleRestoreFromTrash(task)}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
+                    >
+                      Ripristina
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handlePermanentDelete(task.id)}
+                      className="px-3 py-1.5 rounded-xl border border-rose-200 text-rose-600 text-xs font-semibold hover:bg-rose-50"
+                    >
+                      Elimina per sempre
+                    </button>
                   </div>
                 </div>
-              </div>
-
-              {/* Backup JSON */}
-              <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
-                <h2 className="font-bold text-base">Backup e Ripristino JSON</h2>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    onClick={handleExportJSON}
-                    className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold"
-                  >
-                    Esporta Backup JSON
-                  </button>
-                  <label className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-semibold cursor-pointer hover:bg-slate-50">
-                    Importa Backup JSON
-                    <input type="file" accept=".json" onChange={handleImportJSON} className="hidden" />
-                  </label>
-                </div>
-              </div>
-
-              {/* Gestione Utenti (solo Admin) */}
-              {currentUser.ruolo === 'Admin' && (
-                <AdminUsersPanel
-                  users={users}
-                  setUsers={setUsers}
-                  apiUrl={apiUrl}
-                  apiFetch={apiFetch}
-                  showToast={showToast}
-                />
-              )}
-            </div>
-          )}
-        </main>
-      </div>
-
-      {/* BARRA NAVIGAZIONE INFERIORE MOBILE */}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 flex justify-around py-2 z-30">
-        {[
-          { id: 'dashboard', label: 'Home', icon: '🏠' },
-          { id: 'pianificazione', label: 'Piani', icon: '🗓️' },
-          { id: 'calendario', label: 'Calendario', icon: '📅' },
-          { id: 'cestino', label: 'Cestino', icon: '🗑️' },
-          { id: 'impostazioni', label: 'Opzioni', icon: '⚙️' },
-        ].map((tab) => (
-          <button
-            key={tab.id}
-            onClick={() => setActiveTab(tab.id)}
-            className={`flex flex-col items-center text-[11px] font-semibold ${
-              activeTab === tab.id ? 'text-blue-600' : 'text-slate-500'
-            }`}
-          >
-            <span className="text-base">{tab.icon}</span>
-            <span>{tab.label}</span>
-          </button>
-        ))}
-      </nav>
-
-      {/* MODALE CREAZIONE / MODIFICA ATTIVITÀ */}
-      {editingTask && (
-        <TaskEditorModal
-          task={editingTask}
-          users={users}
-          groups={groups}
-          categories={categories}
-          currentUser={currentUser}
-          attachments={attachments.filter((a) => a.task_id === editingTask.id)}
-          onAddAttachment={(att) => setAttachments((prev) => [...prev, att])}
-          onClose={() => setEditingTask(null)}
-          onSave={async (saved) => {
-            await persistTask(saved);
-            setEditingTask(null);
-            showToast('Attività salvata', 'success');
-          }}
-        />
-      )}
-
-      {/* LIGHTBOX IMMAGINI */}
-      {lightboxMedia && (
-        <div
-          onClick={() => setLightboxMedia(null)}
-          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
-        >
-          <img
-            src={lightboxMedia.data_url}
-            alt={lightboxMedia.nome_file}
-            className="max-w-full max-h-[85vh] rounded-2xl shadow-2xl"
-          />
-        </div>
-      )}
-
-      {/* TOAST NOTIFICHE */}
-      {toast && (
-        <div className="fixed bottom-16 md:bottom-5 right-4 z-50 bg-slate-900 text-white text-xs sm:text-sm px-4 py-2.5 rounded-xl shadow-lg">
-          {toast.message}
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ============================================================================
-// SUB-COMPONENTE: MODALE EDITOR ATTIVITÀ
-// ============================================================================
-function TaskEditorModal({
-  task,
-  users,
-  groups,
-  categories,
-  currentUser,
-  attachments,
-  onAddAttachment,
-  onClose,
-  onSave,
-}) {
-  const [form, setForm] = useState({ ...task });
-  const [newSubTitle, setNewSubTitle] = useState('');
-  const [newComment, setNewComment] = useState('');
-
-  async function handleFileUpload(e) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.type.startsWith('image/')) {
-      const compressed = await compressImageFile(file);
-      onAddAttachment({
-        id: `att_${Date.now()}`,
-        task_id: form.id,
-        tipo: 'image',
-        nome_file: file.name,
-        mime_type: compressed.mimeType,
-        dimensione_byte: compressed.size,
-        data_url: compressed.dataUrl,
-        created_at: new Date().toISOString(),
-      });
-    } else {
-      const reader = new FileReader();
-      reader.onload = (ev) => {
-        onAddAttachment({
-          id: `att_${Date.now()}`,
-          task_id: form.id,
-          tipo: file.type.startsWith('video/') ? 'video' : 'file',
-          nome_file: file.name,
-          mime_type: file.type || 'application/octet-stream',
-          dimensione_byte: file.size,
-          data_url: ev.target.result,
-          created_at: new Date().toISOString(),
-        });
-      };
-      reader.readAsDataURL(file);
-    }
-  }
-
-  return (
-    <div className="fixed inset-0 z-40 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
-      <div className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-slate-200 p-5 space-y-4 max-h-[90vh] overflow-y-auto">
-        <div className="flex items-center justify-between">
-          <h2 className="font-bold text-lg">Dettagli Attività</h2>
-          <button onClick={onClose} className="text-slate-400 hover:text-slate-700 text-lg">
-            ✕
-          </button>
-        </div>
-
-        <div className="space-y-3 text-sm">
-          <input
-            type="text"
-            value={form.titolo}
-            onChange={(e) => setForm({ ...form, titolo: e.target.value })}
-            placeholder="Titolo attività..."
-            className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 font-semibold"
-          />
-
-          <textarea
-            rows={2}
-            value={form.note || ''}
-            onChange={(e) => setForm({ ...form, note: e.target.value })}
-            placeholder="Note aggiuntive..."
-            className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-xs"
-          />
-
-          <div className="grid grid-cols-2 gap-2.5">
-            <div>
-              <label className="block text-xs text-slate-500 mb-1">Visibilità</label>
-              <select
-                value={form.visibilita}
-                onChange={(e) => setForm({ ...form, visibilita: e.target.value })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
-              >
-                <option value="Pubblica">👥 Pubblica (Gruppo)</option>
-                <option value="Privata">🔒 Privata (Solo io)</option>
-              </select>
-            </div>
-
-            {form.visibilita === 'Pubblica' && (
-              <div>
-                <label className="block text-xs text-slate-500 mb-1">Gruppo</label>
-                <select
-                  value={form.gruppo_id || 'grp_family'}
-                  onChange={(e) => setForm({ ...form, gruppo_id: e.target.value })}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
-                >
-                  {groups.map((g) => (
-                    <option key={g.id} value={g.id}>
-                      {g.nome}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              ))
             )}
-
-            <div>
-              <label className="block text-xs text-slate-500 mb-1">Stato</label>
-              <select
-                value={form.stato}
-                onChange={(e) => setForm({ ...form, stato: e.target.value })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
-              >
-                {STATI.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-500 mb-1">Priorità</label>
-              <select
-                value={form.priorita}
-                onChange={(e) => setForm({ ...form, priorita: e.target.value })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
-              >
-                {PRIORITA.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-500 mb-1">Scadenza</label>
-              <input
-                type="date"
-                value={form.data_scadenza || ''}
-                onChange={(e) => setForm({ ...form, data_scadenza: e.target.value })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-500 mb-1">Ora (opzionale)</label>
-              <input
-                type="time"
-                value={form.ora_scadenza || ''}
-                onChange={(e) => setForm({ ...form, ora_scadenza: e.target.value })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-500 mb-1">Ricorrenza</label>
-              <select
-                value={form.ricorrenza?.tipo || 'nessuna'}
-                onChange={(e) =>
-                  setForm({
-                    ...form,
-                    ricorrenza: { tipo: e.target.value, intervallo: form.ricorrenza?.intervallo || 1 },
-                  })
-                }
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
-              >
-                <option value="nessuna">Nessuna</option>
-                <option value="giornaliera">Giornaliera</option>
-                <option value="settimanale">Settimanale</option>
-                <option value="mensile">Mensile</option>
-                <option value="annuale">Annuale</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-500 mb-1">Tipologia</label>
-              <select
-                value={form.tipologia_id || ''}
-                onChange={(e) => setForm({ ...form, tipologia_id: e.target.value })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
-              >
-                {categories.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.nome}
-                  </option>
-                ))}
-              </select>
-            </div>
           </div>
+        )}
 
-          {/* Sotto-attività */}
-          <div className="space-y-1.5 pt-2 border-t border-slate-100">
-            <label className="block text-xs font-semibold text-slate-600">Sotto-attività</label>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={newSubTitle}
-                onChange={(e) => setNewSubTitle(e.target.value)}
-                placeholder="Nuovo passaggio..."
-                className="flex-1 rounded-xl border border-slate-300 px-3 py-1.5 text-xs"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  if (!newSubTitle.trim()) return;
-                  setForm({
-                    ...form,
-                    sottoattivita: [
-                      ...(form.sottoattivita || []),
-                      { id: `sub_${Date.now()}`, titolo: newSubTitle.trim(), done: false },
-                    ],
-                  });
-                  setNewSubTitle('');
-                }}
-                className="px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-semibold"
-              >
-                +
-              </button>
-            </div>
-            {(form.sottoattivita || []).map((s) => (
-              <div key={s.id} className="flex items-center justify-between text-xs bg-slate-50 px-2.5 py-1.5 rounded-lg">
-                <span>{s.titolo}</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setForm({
-                      ...form,
-                      sottoattivita: form.sottoattivita.filter((item) => item.id !== s.id),
-                    })
-                  }
-                  className="text-rose-500"
-                >
-                  ✕
-                </button>
-              </div>
-            ))}
-          </div>
+        {/* ====================================================================
+            SCHEDA 5: IMPOSTAZIONI
+        ==================================================================== */}
+        {activeTab === 'impostazioni' && (
+          <div className="grid md:grid-cols-2 gap-4">
+            {/* Connessione Backend & Pulizia Media */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
+              <h2 className="text-sm font-bold text-slate-900">Sincronizzazione Cloud & Media</h2>
+              <form onSubmit={handleSaveApiUrl} className="space-y-2">
+                <label className="block text-xs font-semibold text-slate-600">
+                  URL Backend API (Render / Node)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    value={apiUrl}
+                    onChange={(e) => setApiUrl(e.target.value)}
+                    placeholder="https://todo-app-api-i7po.onrender.com"
+                    className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3.5 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
+                  >
+                    Salva
+                  </button>
+                </div>
+              </form>
 
-          {/* Allegati Foto/Video */}
-          <div className="space-y-1.5 pt-2 border-t border-slate-100">
-            <label className="block text-xs font-semibold text-slate-600">
-              Allega Foto o Video ({attachments.length})
-            </label>
-            <input type="file" accept="image/*,video/*" onChange={handleFileUpload} className="text-xs" />
-          </div>
-
-          {/* Commenti con @menzioni */}
-          <div className="space-y-1.5 pt-2 border-t border-slate-100">
-            <label className="block text-xs font-semibold text-slate-600">Commenti</label>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={newComment}
-                onChange={(e) => setNewComment(e.target.value)}
-                placeholder="Scrivi un commento (usa @nome)..."
-                className="flex-1 rounded-xl border border-slate-300 px-3 py-1.5 text-xs"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  if (!newComment.trim()) return;
-                  setForm({
-                    ...form,
-                    commenti: [
-                      ...(form.commenti || []),
-                      {
-                        id: `cmt_${Date.now()}`,
-                        autore: currentUser.nome,
-                        testo: newComment.trim(),
-                        createdAt: new Date().toISOString(),
-                      },
-                    ],
-                  });
-                  setNewComment('');
-                }}
-                className="px-3 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-semibold"
-              >
-                Invia
-              </button>
-            </div>
-            {(form.commenti || []).map((c) => (
-              <div key={c.id} className="text-xs bg-slate-50 p-2 rounded-lg">
-                <strong>{c.autore}:</strong> {c.testo}
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold"
-          >
-            Annulla
-          </button>
-          <button
-            type="button"
-            onClick={() => form.titolo.trim() && onSave(form)}
-            className="px-5 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
-          >
-            Salva Attività
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ============================================================================
-// SUB-COMPONENTE: GESTIONE PROFILI FAMIGLIA (SOLO ADMIN)
-// ============================================================================
-function AdminUsersPanel({ users, setUsers, apiUrl, apiFetch, showToast }) {
-  const [nome, setNome] = useState('');
-  const [pin, setPin] = useState('');
-  const [ruolo, setRuolo] = useState('Utente');
-  const [colore, setColore] = useState('#10B981');
-
-  async function handleAddUser(e) {
-    e.preventDefault();
-    if (!nome.trim() || !/^\d{4}$/.test(pin)) {
-      showToast('Inserisci nome e PIN di 4 cifre', 'error');
-      return;
-    }
-    try {
-      if (apiUrl) {
-        const res = await apiFetch('/api/admin/users', {
-          method: 'POST',
-          body: JSON.stringify({ nome: nome.trim(), ruolo, colore, pin, attivo: true }),
-        });
-        setUsers((prev) => [
-          ...prev,
-          { id: res.id || `usr_${Date.now()}`, nome: nome.trim(), ruolo, colore, attivo: true },
-        ]);
-      } else {
-        setUsers((prev) => [
-          ...prev,
-          { id: `usr_${Date.now()}`, nome: nome.trim(), ruolo, colore, pinLocal: pin, attivo: true },
-        ]);
-      }
-      setNome('');
-      setPin('');
-      showToast('Profilo aggiunto', 'success');
-    } catch (err) {
-      showToast(err.message || 'Errore salvataggio profilo', 'error');
-    }
-  }
-
-  return (
-    <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
-      <h2 className="font-bold text-base">Gestione Profili Famiglia (Admin)</h2>
-
-      <form onSubmit={handleAddUser} className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-        <input
-          type="text"
-          value={nome}
-          onChange={(e) => setNome(e.target.value)}
-          placeholder="Nome"
-          className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
-        />
-        <input
-          type="password"
-          inputMode="numeric"
-          maxLength={4}
-          value={pin}
-          onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
-          placeholder="PIN 4 cifre"
-          className="rounded-xl border border-slate-300 px-3 py-2 text-xs text-center"
-        />
-        <select
-          value={ruolo}
-          onChange={(e) => setRuolo(e.target.value)}
-          className="rounded-xl border border-slate-300 px-2.5 py-2 text-xs bg-white"
-        >
-          <option value="Utente">Utente</option>
-          <option value="Admin">Admin</option>
-        </select>
-        <input
-          type="color"
-          value={colore}
-          onChange={(e) => setColore(e.target.value)}
-          className="w-full h-9 rounded-xl border border-slate-300 cursor-pointer"
-        />
-        <button
-          type="submit"
-          className="col-span-2 sm:col-span-1 rounded-xl bg-blue-600 text-white text-xs font-semibold py-2"
-        >
-          + Aggiungi
-        </button>
-      </form>
-
-      <div className="divide-y divide-slate-100">
-        {users.map((u) => (
-          <div key={u.id} className="py-2 flex items-center justify-between text-xs">
-            <div className="flex items-center gap-2">
-              <span className="w-3.5 h-3.5 rounded-full" style={{ backgroundColor: u.colore }} />
-              <span className="font-semibold">{u.nome}</span>
-              <span className="text-slate-400">({u.ruolo})</span>
-            </div>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                <label className="flex items-center justify-between text-xs font-semibold text-slate-700">
+                  <span>
