@@ -16,12 +16,12 @@ const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '60d';
 const FAMILY_INVITE_CODE = process.env.FAMILY_INVITE_CODE;
 
 if (!DATABASE_URL) {
-  console.error('Errore: variabile d\'ambiente DATABASE_URL mancante');
+  console.error("Errore: variabile d'ambiente DATABASE_URL mancante");
   process.exit(1);
 }
 
 if (!JWT_SECRET) {
-  console.error('Errore: variabile d\'ambiente JWT_SECRET mancante');
+  console.error("Errore: variabile d'ambiente JWT_SECRET mancante");
   process.exit(1);
 }
 
@@ -32,7 +32,6 @@ const pool = new Pool({
 
 const app = express();
 
-// CORS configurabile tramite CORS_ORIGIN (separato da virgole se più origini)
 const allowedOrigins = (process.env.CORS_ORIGIN || '')
   .split(',')
   .map((o) => o.trim())
@@ -53,7 +52,6 @@ app.use(
 
 app.use(express.json({ limit: '5mb' }));
 
-// Middleware di autenticazione JWT con rinnovo silenzioso
 function authRequired(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
@@ -63,7 +61,6 @@ function authRequired(req, res, next) {
     const decoded = jwt.verify(token, JWT_SECRET);
     req.user = decoded;
 
-    // Rinnovo silenzioso se mancano meno di 15 giorni alla scadenza
     const nowSec = Math.floor(Date.now() / 1000);
     const daysLeft = (decoded.exp - nowSec) / 86400;
     if (daysLeft < 15) {
@@ -82,7 +79,6 @@ function authRequired(req, res, next) {
   }
 }
 
-// Inizializzazione tabelle su PostgreSQL (Neon)
 async function initDatabase() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS users (
@@ -90,8 +86,11 @@ async function initDatabase() {
       nome TEXT NOT NULL,
       pin_hash TEXT NOT NULL,
       ruolo TEXT NOT NULL DEFAULT 'membro',
+      colore TEXT DEFAULT '#2563EB',
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS colore TEXT DEFAULT '#2563EB';
 
     CREATE TABLE IF NOT EXISTS categories (
       id SERIAL PRIMARY KEY,
@@ -115,7 +114,6 @@ async function initDatabase() {
     );
   `);
 
-  // Categorie di base se non presenti
   await pool.query(`
     INSERT INTO categories (nome, colore)
     VALUES
@@ -135,7 +133,11 @@ function issueToken(user) {
   );
 }
 
-// Health check per Render
+function verifyInvite(inviteCode) {
+  if (!FAMILY_INVITE_CODE) return true;
+  return String(inviteCode || '').trim() === String(FAMILY_INVITE_CODE).trim();
+}
+
 app.get('/health', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
@@ -146,14 +148,137 @@ app.get('/health', async (_req, res) => {
   }
 });
 
-// Registrazione nuovo membro famiglia con codice invito
+// Verifica codice invito e restituisce profili esistenti o flag primo admin
+app.post('/api/auth/profiles', async (req, res) => {
+  try {
+    const { inviteCode } = req.body || {};
+    if (!verifyInvite(inviteCode)) {
+      return res.status(403).json({ error: 'Codice invito famiglia non valido' });
+    }
+
+    const result = await pool.query(
+      'SELECT id, nome, ruolo, colore FROM users ORDER BY id ASC'
+    );
+
+    return res.json({
+      profiles: result.rows,
+      needsInitialAdmin: result.rows.length === 0,
+    });
+  } catch (err) {
+    console.error('Errore POST /api/auth/profiles:', err);
+    return res.status(500).json({ error: 'Errore durante la verifica del codice' });
+  }
+});
+
+// Setup iniziale primo Admin
+app.post('/api/auth/setup-admin', async (req, res) => {
+  try {
+    const { nome, pin, inviteCode, colore } = req.body || {};
+    if (!verifyInvite(inviteCode)) {
+      return res.status(403).json({ error: 'Codice invito famiglia non valido' });
+    }
+    if (!nome || !String(nome).trim() || !/^\d{4,8}$/.test(String(pin || ''))) {
+      return res.status(400).json({ error: 'Nome e PIN (4-8 cifre) sono obbligatori' });
+    }
+
+    const existing = await pool.query('SELECT id FROM users LIMIT 1');
+    if (existing.rows.length > 0) {
+      return res.status(409).json({ error: 'Esiste già almeno un profilo configurato' });
+    }
+
+    const pinHash = await bcrypt.hash(String(pin), 10);
+    const inserted = await pool.query(
+      `INSERT INTO users (nome, pin_hash, ruolo, colore)
+       VALUES ($1, $2, 'Admin', $3)
+       RETURNING id, nome, ruolo, colore`,
+      [String(nome).trim(), pinHash, colore || '#2563EB']
+    );
+
+    const user = inserted.rows[0];
+    const token = issueToken(user);
+    return res.status(201).json({ token, user });
+  } catch (err) {
+    console.error('Errore POST /api/auth/setup-admin:', err);
+    return res.status(500).json({ error: 'Errore nella creazione del profilo Admin' });
+  }
+});
+
+// Login con userId + PIN
+app.post('/api/auth/login-pin', async (req, res) => {
+  try {
+    const { userId, pin, inviteCode } = req.body || {};
+    if (!verifyInvite(inviteCode)) {
+      return res.status(403).json({ error: 'Codice invito famiglia non valido' });
+    }
+    if (!userId || !pin) {
+      return res.status(400).json({ error: 'Profilo e PIN sono obbligatori' });
+    }
+
+    const result = await pool.query(
+      'SELECT id, nome, pin_hash, ruolo, colore FROM users WHERE id = $1',
+      [Number(userId)]
+    );
+    if (result.rows.length === 0) {
+      return res.status(401).json({ error: 'Profilo non trovato' });
+    }
+
+    const user = result.rows[0];
+    const validPin = await bcrypt.compare(String(pin), user.pin_hash);
+    if (!validPin) {
+      return res.status(401).json({ error: 'PIN non valido' });
+    }
+
+    const token = issueToken(user);
+    return res.json({
+      token,
+      user: { id: user.id, nome: user.nome, ruolo: user.ruolo, colore: user.colore },
+    });
+  } catch (err) {
+    console.error('Errore POST /api/auth/login-pin:', err);
+    return res.status(500).json({ error: 'Errore durante il login con PIN' });
+  }
+});
+
+// Sincronizzazione iniziale dati
+app.get('/api/sync', authRequired, async (_req, res) => {
+  try {
+    const [usersRes, catsRes, tasksRes] = await Promise.all([
+      pool.query('SELECT id, nome, ruolo, colore FROM users ORDER BY id ASC'),
+      pool.query('SELECT * FROM categories ORDER BY id ASC'),
+      pool.query(`
+        SELECT
+          t.*,
+          c.nome AS categoria_nome,
+          c.colore AS categoria_colore,
+          u_ass.nome AS assegnato_nome,
+          u_cre.nome AS creato_nome
+        FROM tasks t
+        LEFT JOIN categories c ON t.categoria_id = c.id
+        LEFT JOIN users u_ass ON t.assegnato_a = u_ass.id
+        LEFT JOIN users u_cre ON t.creato_da = u_cre.id
+        ORDER BY t.completata ASC, t.created_at DESC
+      `),
+    ]);
+
+    return res.json({
+      users: usersRes.rows,
+      categories: catsRes.rows,
+      tasks: tasksRes.rows,
+    });
+  } catch (err) {
+    console.error('Errore GET /api/sync:', err);
+    return res.status(500).json({ error: 'Errore durante la sincronizzazione' });
+  }
+});
+
+// Endpoint compatibili già presenti
 app.post('/api/auth/register', async (req, res) => {
   try {
     const { nome, pin, inviteCode, ruolo } = req.body || {};
     if (!nome || !pin) {
       return res.status(400).json({ error: 'Nome e PIN sono obbligatori' });
     }
-    if (FAMILY_INVITE_CODE && inviteCode !== FAMILY_INVITE_CODE) {
+    if (!verifyInvite(inviteCode)) {
       return res.status(403).json({ error: 'Codice invito famiglia non valido' });
     }
     if (!/^\d{4,8}$/.test(String(pin))) {
@@ -169,7 +294,7 @@ app.post('/api/auth/register', async (req, res) => {
     }
 
     const pinHash = await bcrypt.hash(String(pin), 10);
-    const safeRole = ruolo === 'admin' ? 'admin' : 'membro';
+    const safeRole = ruolo === 'admin' || ruolo === 'Admin' ? 'Admin' : 'Membro';
 
     const inserted = await pool.query(
       `INSERT INTO users (nome, pin_hash, ruolo)
@@ -187,7 +312,6 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 
-// Login con nome e PIN
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { nome, pin } = req.body || {};
@@ -199,7 +323,6 @@ app.post('/api/auth/login', async (req, res) => {
       'SELECT id, nome, pin_hash, ruolo FROM users WHERE LOWER(nome) = LOWER($1)',
       [String(nome).trim()]
     );
-
     if (result.rows.length === 0) {
       return res.status(401).json({ error: 'Credenziali non valide' });
     }
@@ -216,17 +339,14 @@ app.post('/api/auth/login', async (req, res) => {
       user: { id: user.id, nome: user.nome, ruolo: user.ruolo },
     });
   } catch (err) {
-    console.error('Errore /api/auth/login:', err);
-    return res.status(500).json({ error: 'Errore durante l\'accesso' });
+    console.error("Errore /api/auth/login:", err);
+    return res.status(500).json({ error: "Errore durante l'accesso" });
   }
 });
 
-// Elenco membri famiglia (visibile per selezione rapida al login)
 app.get('/api/users', async (_req, res) => {
   try {
-    const result = await pool.query(
-      'SELECT id, nome, ruolo FROM users ORDER BY id ASC'
-    );
+    const result = await pool.query('SELECT id, nome, ruolo, colore FROM users ORDER BY id ASC');
     res.json(result.rows);
   } catch (err) {
     console.error('Errore GET /api/users:', err);
@@ -234,7 +354,6 @@ app.get('/api/users', async (_req, res) => {
   }
 });
 
-// Categorie
 app.get('/api/categories', authRequired, async (_req, res) => {
   try {
     const result = await pool.query('SELECT * FROM categories ORDER BY id ASC');
@@ -265,7 +384,6 @@ app.post('/api/categories', authRequired, async (req, res) => {
   }
 });
 
-// Tasks (ToDo)
 app.get('/api/tasks', authRequired, async (_req, res) => {
   try {
     const result = await pool.query(`
@@ -290,10 +408,21 @@ app.get('/api/tasks', authRequired, async (_req, res) => {
 
 app.post('/api/tasks', authRequired, async (req, res) => {
   try {
-    const { titolo, descrizione, priorita, scadenza, categoria_id, assegnato_a } = req.body || {};
+    const body = req.body || {};
+    const titolo = body.titolo;
     if (!titolo || !String(titolo).trim()) {
       return res.status(400).json({ error: 'Il titolo è obbligatorio' });
     }
+
+    const descrizione = body.descrizione ?? body.note ?? '';
+    const priorita = body.priorita || 'media';
+    const scadenza = body.scadenza || body.data_scadenza || null;
+    const categoriaId = body.categoria_id || null;
+    const assegnatoA =
+      body.assegnato_a ||
+      (Array.isArray(body.assegnatari_ids) && Number.isInteger(Number(body.assegnatari_ids[0]))
+        ? Number(body.assegnatari_ids[0])
+        : req.user.id);
 
     const result = await pool.query(
       `INSERT INTO tasks (titolo, descrizione, priorita, scadenza, categoria_id, assegnato_a, creato_da)
@@ -301,18 +430,18 @@ app.post('/api/tasks', authRequired, async (req, res) => {
        RETURNING *`,
       [
         String(titolo).trim(),
-        descrizione ? String(descrizione).trim() : '',
-        priorita || 'media',
-        scadenza || null,
-        categoria_id || null,
-        assegnato_a || req.user.id,
+        String(descrizione).trim(),
+        priorita,
+        scadenza,
+        categoriaId,
+        assegnatoA,
         req.user.id,
       ]
     );
     res.status(201).json(result.rows[0]);
   } catch (err) {
     console.error('Errore POST /api/tasks:', err);
-    res.status(500).json({ error: 'Errore nella creazione dell\'attività' });
+    res.status(500).json({ error: "Errore nella creazione dell'attività" });
   }
 });
 
@@ -366,7 +495,7 @@ app.put('/api/tasks/:id', authRequired, async (req, res) => {
     res.json(updated.rows[0]);
   } catch (err) {
     console.error('Errore PUT /api/tasks/:id:', err);
-    res.status(500).json({ error: 'Errore nell\'aggiornamento dell\'attività' });
+    res.status(500).json({ error: "Errore nell'aggiornamento dell'attività" });
   }
 });
 
@@ -383,11 +512,10 @@ app.delete('/api/tasks/:id', authRequired, async (req, res) => {
     res.json({ deleted: true, id: taskId });
   } catch (err) {
     console.error('Errore DELETE /api/tasks/:id:', err);
-    res.status(500).json({ error: 'Errore nell\'eliminazione dell\'attività' });
+    res.status(500).json({ error: "Errore nell'eliminazione dell'attività" });
   }
 });
 
-// Avvio server solo dopo inizializzazione DB
 async function start() {
   try {
     await initDatabase();
@@ -395,7 +523,7 @@ async function start() {
       console.log(`Server avviato sulla porta ${PORT}`);
     });
   } catch (err) {
-    console.error('Errore critico all\'avvio del server:', err);
+    console.error("Errore critico all'avvio del server:", err);
     process.exit(1);
   }
 }
