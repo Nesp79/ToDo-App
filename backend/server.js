@@ -79,48 +79,58 @@ function authRequired(req, res, next) {
   }
 }
 
+function generateUserId() {
+  return `usr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
 async function initDatabase() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS users (
-      id SERIAL PRIMARY KEY,
+      id TEXT PRIMARY KEY,
       nome TEXT NOT NULL,
       pin_hash TEXT NOT NULL,
       ruolo TEXT NOT NULL DEFAULT 'membro',
       colore TEXT DEFAULT '#2563EB',
+      attivo BOOLEAN DEFAULT TRUE,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
     ALTER TABLE users ADD COLUMN IF NOT EXISTS colore TEXT DEFAULT '#2563EB';
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS attivo BOOLEAN DEFAULT TRUE;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
 
     CREATE TABLE IF NOT EXISTS categories (
-      id SERIAL PRIMARY KEY,
+      id TEXT PRIMARY KEY,
       nome TEXT NOT NULL UNIQUE,
       colore TEXT DEFAULT '#4f46e5',
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
+    ALTER TABLE categories ADD COLUMN IF NOT EXISTS colore TEXT DEFAULT '#4f46e5';
+    ALTER TABLE categories ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+
     CREATE TABLE IF NOT EXISTS tasks (
-      id SERIAL PRIMARY KEY,
+      id TEXT PRIMARY KEY,
       titolo TEXT NOT NULL,
       descrizione TEXT DEFAULT '',
       completata BOOLEAN NOT NULL DEFAULT FALSE,
       priorita TEXT NOT NULL DEFAULT 'media',
       scadenza DATE,
-      categoria_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
-      assegnato_a INTEGER REFERENCES users(id) ON DELETE SET NULL,
-      creato_da INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      categoria_id TEXT,
+      assegnato_a TEXT,
+      creato_da TEXT,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
   `);
 
   await pool.query(`
-    INSERT INTO categories (nome, colore)
+    INSERT INTO categories (id, nome, colore)
     VALUES
-      ('Casa', '#10b981'),
-      ('Spesa', '#f59e0b'),
-      ('Famiglia', '#6366f1'),
-      ('Urgente', '#ef4444')
+      ('cat_casa', 'Casa', '#10b981'),
+      ('cat_spesa', 'Spesa', '#f59e0b'),
+      ('cat_famiglia', 'Famiglia', '#6366f1'),
+      ('cat_urgente', 'Urgente', '#ef4444')
     ON CONFLICT (nome) DO NOTHING;
   `);
 }
@@ -157,7 +167,7 @@ app.post('/api/auth/profiles', async (req, res) => {
     }
 
     const result = await pool.query(
-      'SELECT id, nome, ruolo, colore FROM users ORDER BY id ASC'
+      'SELECT id, nome, ruolo, colore FROM users ORDER BY created_at ASC, id ASC'
     );
 
     return res.json({
@@ -186,12 +196,13 @@ app.post('/api/auth/setup-admin', async (req, res) => {
       return res.status(409).json({ error: 'Esiste già almeno un profilo configurato' });
     }
 
+    const userId = generateUserId();
     const pinHash = await bcrypt.hash(String(pin), 10);
     const inserted = await pool.query(
-      `INSERT INTO users (nome, pin_hash, ruolo, colore)
-       VALUES ($1, $2, 'Admin', $3)
+      `INSERT INTO users (id, nome, pin_hash, ruolo, colore, attivo)
+       VALUES ($1, $2, $3, 'Admin', $4, TRUE)
        RETURNING id, nome, ruolo, colore`,
-      [String(nome).trim(), pinHash, colore || '#2563EB']
+      [userId, String(nome).trim(), pinHash, colore || '#2563EB']
     );
 
     const user = inserted.rows[0];
@@ -216,7 +227,7 @@ app.post('/api/auth/login-pin', async (req, res) => {
 
     const result = await pool.query(
       'SELECT id, nome, pin_hash, ruolo, colore FROM users WHERE id = $1',
-      [Number(userId)]
+      [String(userId)]
     );
     if (result.rows.length === 0) {
       return res.status(401).json({ error: 'Profilo non trovato' });
@@ -243,7 +254,7 @@ app.post('/api/auth/login-pin', async (req, res) => {
 app.get('/api/sync', authRequired, async (_req, res) => {
   try {
     const [usersRes, catsRes, tasksRes] = await Promise.all([
-      pool.query('SELECT id, nome, ruolo, colore FROM users ORDER BY id ASC'),
+      pool.query('SELECT id, nome, ruolo, colore FROM users ORDER BY created_at ASC, id ASC'),
       pool.query('SELECT * FROM categories ORDER BY id ASC'),
       pool.query(`
         SELECT
@@ -271,10 +282,10 @@ app.get('/api/sync', authRequired, async (_req, res) => {
   }
 });
 
-// Endpoint compatibili già presenti
+// Registrazione nuovo membro famiglia con codice invito
 app.post('/api/auth/register', async (req, res) => {
   try {
-    const { nome, pin, inviteCode, ruolo } = req.body || {};
+    const { nome, pin, inviteCode, ruolo, colore } = req.body || {};
     if (!nome || !pin) {
       return res.status(400).json({ error: 'Nome e PIN sono obbligatori' });
     }
@@ -293,14 +304,15 @@ app.post('/api/auth/register', async (req, res) => {
       return res.status(409).json({ error: 'Esiste già un membro con questo nome' });
     }
 
+    const userId = generateUserId();
     const pinHash = await bcrypt.hash(String(pin), 10);
     const safeRole = ruolo === 'admin' || ruolo === 'Admin' ? 'Admin' : 'Membro';
 
     const inserted = await pool.query(
-      `INSERT INTO users (nome, pin_hash, ruolo)
-       VALUES ($1, $2, $3)
-       RETURNING id, nome, ruolo, created_at`,
-      [String(nome).trim(), pinHash, safeRole]
+      `INSERT INTO users (id, nome, pin_hash, ruolo, colore, attivo)
+       VALUES ($1, $2, $3, $4, $5, TRUE)
+       RETURNING id, nome, ruolo, colore, created_at`,
+      [userId, String(nome).trim(), pinHash, safeRole, colore || '#10B981']
     );
 
     const user = inserted.rows[0];
@@ -312,6 +324,7 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 
+// Login con nome e PIN
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { nome, pin } = req.body || {};
@@ -320,7 +333,7 @@ app.post('/api/auth/login', async (req, res) => {
     }
 
     const result = await pool.query(
-      'SELECT id, nome, pin_hash, ruolo FROM users WHERE LOWER(nome) = LOWER($1)',
+      'SELECT id, nome, pin_hash, ruolo, colore FROM users WHERE LOWER(nome) = LOWER($1)',
       [String(nome).trim()]
     );
     if (result.rows.length === 0) {
@@ -336,7 +349,7 @@ app.post('/api/auth/login', async (req, res) => {
     const token = issueToken(user);
     return res.json({
       token,
-      user: { id: user.id, nome: user.nome, ruolo: user.ruolo },
+      user: { id: user.id, nome: user.nome, ruolo: user.ruolo, colore: user.colore },
     });
   } catch (err) {
     console.error("Errore /api/auth/login:", err);
@@ -346,7 +359,7 @@ app.post('/api/auth/login', async (req, res) => {
 
 app.get('/api/users', async (_req, res) => {
   try {
-    const result = await pool.query('SELECT id, nome, ruolo, colore FROM users ORDER BY id ASC');
+    const result = await pool.query('SELECT id, nome, ruolo, colore FROM users ORDER BY created_at ASC, id ASC');
     res.json(result.rows);
   } catch (err) {
     console.error('Errore GET /api/users:', err);
@@ -370,12 +383,13 @@ app.post('/api/categories', authRequired, async (req, res) => {
     if (!nome || !String(nome).trim()) {
       return res.status(400).json({ error: 'Il nome della categoria è obbligatorio' });
     }
+    const catId = `cat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const result = await pool.query(
-      `INSERT INTO categories (nome, colore)
-       VALUES ($1, $2)
+      `INSERT INTO categories (id, nome, colore)
+       VALUES ($1, $2, $3)
        ON CONFLICT (nome) DO UPDATE SET colore = EXCLUDED.colore
        RETURNING *`,
-      [String(nome).trim(), colore || '#4f46e5']
+      [catId, String(nome).trim(), colore || '#4f46e5']
     );
     res.status(201).json(result.rows[0]);
   } catch (err) {
@@ -414,28 +428,38 @@ app.post('/api/tasks', authRequired, async (req, res) => {
       return res.status(400).json({ error: 'Il titolo è obbligatorio' });
     }
 
+    const taskId = body.id ? String(body.id) : `tsk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const descrizione = body.descrizione ?? body.note ?? '';
     const priorita = body.priorita || 'media';
     const scadenza = body.scadenza || body.data_scadenza || null;
-    const categoriaId = body.categoria_id || null;
+    const categoriaId = body.categoria_id ? String(body.categoria_id) : null;
     const assegnatoA =
       body.assegnato_a ||
-      (Array.isArray(body.assegnatari_ids) && Number.isInteger(Number(body.assegnatari_ids[0]))
-        ? Number(body.assegnatari_ids[0])
-        : req.user.id);
+      (Array.isArray(body.assegnatari_ids) && body.assegnatari_ids[0]
+        ? String(body.assegnatari_ids[0])
+        : String(req.user.id));
 
     const result = await pool.query(
-      `INSERT INTO tasks (titolo, descrizione, priorita, scadenza, categoria_id, assegnato_a, creato_da)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `INSERT INTO tasks (id, titolo, descrizione, priorita, scadenza, categoria_id, assegnato_a, creato_da)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (id) DO UPDATE SET
+         titolo = EXCLUDED.titolo,
+         descrizione = EXCLUDED.descrizione,
+         priorita = EXCLUDED.priorita,
+         scadenza = EXCLUDED.scadenza,
+         categoria_id = EXCLUDED.categoria_id,
+         assegnato_a = EXCLUDED.assegnato_a,
+         updated_at = CURRENT_TIMESTAMP
        RETURNING *`,
       [
+        taskId,
         String(titolo).trim(),
         String(descrizione).trim(),
         priorita,
         scadenza,
         categoriaId,
         assegnatoA,
-        req.user.id,
+        String(req.user.id),
       ]
     );
     res.status(201).json(result.rows[0]);
@@ -447,11 +471,7 @@ app.post('/api/tasks', authRequired, async (req, res) => {
 
 app.put('/api/tasks/:id', authRequired, async (req, res) => {
   try {
-    const taskId = Number(req.params.id);
-    if (!Number.isInteger(taskId)) {
-      return res.status(400).json({ error: 'ID attività non valido' });
-    }
-
+    const taskId = String(req.params.id);
     const currentRes = await pool.query('SELECT * FROM tasks WHERE id = $1', [taskId]);
     if (currentRes.rows.length === 0) {
       return res.status(404).json({ error: 'Attività non trovata' });
@@ -501,10 +521,7 @@ app.put('/api/tasks/:id', authRequired, async (req, res) => {
 
 app.delete('/api/tasks/:id', authRequired, async (req, res) => {
   try {
-    const taskId = Number(req.params.id);
-    if (!Number.isInteger(taskId)) {
-      return res.status(400).json({ error: 'ID attività non valido' });
-    }
+    const taskId = String(req.params.id);
     const deleted = await pool.query('DELETE FROM tasks WHERE id = $1 RETURNING id', [taskId]);
     if (deleted.rows.length === 0) {
       return res.status(404).json({ error: 'Attività non trovata' });
