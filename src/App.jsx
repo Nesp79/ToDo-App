@@ -1193,232 +1193,232 @@ export default function App() {
   // ============================================================================
   // RENDER CARD ATTIVITÀ
   // ============================================================================
-  function renderTaskCard(task) {
-    const today = todayISO();
-    const isOverdue =
-      task.stato !== 'Completata' &&
-      task.stato !== 'Annullata' &&
-      task.data_scadenza &&
-      task.data_scadenza < today;
-    const isToday = task.data_scadenza === today;
-    const group = groups.find((g) => g.id === task.gruppo_id);
-    const category = categories.find((c) => c.id === task.tipologia_id);
-    const taskAttachments = attachments.filter((a) => a.task_id === task.id);
-    const isTimerRunning = activeTimerTaskId === task.id;
-    const subs = task.sottoattivita || [];
+function renderTaskCard(task) {
+  const today = todayISO();
+  const isOverdue =
+    task.stato !== 'Completata' &&
+    task.stato !== 'Annullata' &&
+    task.data_scadenza &&
+    task.data_scadenza < today;
+  const isToday = task.data_scadenza === today;
+  const group = groups.find((g) => g.id === task.gruppo_id);
+  const category = categories.find((c) => c.id === task.tipologia_id);
+  const taskAttachments = attachments.filter((a) => a.task_id === task.id);
+  const isTimerRunning = activeTimerTaskId === task.id;
+  const subs = task.sottoattivita || [];
 
-    return (
-      <div
-        key={task.id}
-        className={`bg-white rounded-2xl border transition ${
-          isOverdue ? 'border-rose-300' : 'border-slate-200'
-        } ${compactView ? 'p-3' : 'p-4'} shadow-sm space-y-2.5`}
-      >
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-start gap-3 min-w-0">
-            {!task.eliminata_at && (
-              <button
-                type="button"
-                onClick={() => handleCompleteTask(task)}
-                title="Completa attività"
-                className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition ${
-                  task.stato === 'Completata'
-                    ? 'bg-emerald-600 border-emerald-600 text-white'
-                    : 'border-slate-300 hover:border-blue-600'
+  return (
+    <div
+      key={task.id}
+      className={`bg-white rounded-2xl border transition overflow-hidden ${
+        isOverdue ? 'border-rose-300' : 'border-slate-200'
+      } ${compactView ? 'p-3' : 'p-4'} shadow-sm space-y-2.5`}
+    >
+      <div className="flex items-start gap-3 min-w-0">
+        {!task.eliminata_at && (
+          <button
+            type="button"
+            onClick={() => handleCompleteTask(task)}
+            title="Completa attività"
+            className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition ${
+              task.stato === 'Completata'
+                ? 'bg-emerald-600 border-emerald-600 text-white'
+                : 'border-slate-300 hover:border-blue-600'
+            }`}
+          >
+            {task.stato === 'Completata' ? '✓' : ''}
+          </button>
+        )}
+
+        <div className="min-w-0 flex-1 space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <h3
+              className={`font-semibold text-slate-900 break-words ${
+                compactView ? 'text-sm' : 'text-base'
+              } ${task.stato === 'Completata' ? 'line-through text-slate-400' : ''}`}
+            >
+              {task.titolo}
+            </h3>
+            <span
+              className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+                STATO_STYLES[task.stato] || STATO_STYLES.Aperta
+              }`}
+            >
+              {task.stato}
+            </span>
+            <span
+              className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+                PRIORITA_STYLES[task.priorita] || PRIORITA_STYLES.Media
+              }`}
+            >
+              {task.priorita}
+            </span>
+            {task.visibilita === 'Privata' && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-purple-50 text-purple-700 border border-purple-200">
+                Privata
+              </span>
+            )}
+            {group && task.visibilita !== 'Privata' && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                {group.nome}
+              </span>
+            )}
+            {category && (
+              <span
+                className="text-[11px] font-medium px-2 py-0.5 rounded-full text-white"
+                style={{ backgroundColor: category.colore || '#10B981' }}
+              >
+                {category.nome}
+              </span>
+            )}
+            {task.data_scadenza && (
+              <span
+                className={`text-xs font-medium ${
+                  isOverdue ? 'text-rose-600 font-semibold' : isToday ? 'text-blue-600' : 'text-slate-500'
                 }`}
               >
-                {task.stato === 'Completata' ? '✓' : ''}
-              </button>
+                📅 {task.data_scadenza} {task.ora_scadenza ? `· ${task.ora_scadenza}` : ''}
+              </span>
             )}
-            <div className="min-w-0 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3
-                  className={`font-semibold text-slate-900 ${
-                    compactView ? 'text-sm' : 'text-base'
-                  } ${task.stato === 'Completata' ? 'line-through text-slate-400' : ''}`}
-                >
-                  {task.titolo}
-                </h3>
-                <span
-                  className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
-                    STATO_STYLES[task.stato] || STATO_STYLES.Aperta
-                  }`}
-                >
-                  {task.stato}
-                </span>
-                <span
-                  className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
-                    PRIORITA_STYLES[task.priorita] || PRIORITA_STYLES.Media
-                  }`}
-                >
-                  {task.priorita}
-                </span>
-                {task.visibilita === 'Privata' && (
-                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-purple-50 text-purple-700 border border-purple-200">
-                    Privata
-                  </span>
-                )}
-                {group && task.visibilita !== 'Privata' && (
-                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                    {group.nome}
-                  </span>
-                )}
-                {category && (
-                  <span
-                    className="text-[11px] font-medium px-2 py-0.5 rounded-full text-white"
-                    style={{ backgroundColor: category.colore || '#10B981' }}
-                  >
-                    {category.nome}
-                  </span>
-                )}
-                {task.data_scadenza && (
-                  <span
-                    className={`text-xs font-medium ${
-                      isOverdue ? 'text-rose-600 font-semibold' : isToday ? 'text-blue-600' : 'text-slate-500'
-                    }`}
-                  >
-                    📅 {task.data_scadenza} {task.ora_scadenza ? `· ${task.ora_scadenza}` : ''}
-                  </span>
-                )}
-                {task.ricorrenza?.tipo && task.ricorrenza.tipo !== 'nessuna' && (
-                  <span className="text-[11px] text-indigo-600 font-medium">
-                    🔁 {task.ricorrenza.tipo}
-                  </span>
-                )}
-              </div>
+            {task.ricorrenza?.tipo && task.ricorrenza.tipo !== 'nessuna' && (
+              <span className="text-[11px] text-indigo-600 font-medium">
+                🔁 {task.ricorrenza.tipo}
+              </span>
+            )}
+          </div>
 
-              {!compactView && task.note && (
-                <p className="text-sm text-slate-600 whitespace-pre-line">{task.note}</p>
-              )}
+          {!compactView && task.note && (
+            <p className="text-sm text-slate-600 whitespace-pre-line break-words">{task.note}</p>
+          )}
 
-              {(task.tag || []).length > 0 && (
-                <div className="flex flex-wrap gap-1.5 pt-0.5">
-                  {task.tag.map((tg) => (
-                    <span key={tg} className="text-[11px] text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md">
-                      #{tg}
-                    </span>
-                  ))}
-                </div>
-              )}
+          {(task.tag || []).length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-0.5">
+              {task.tag.map((tg) => (
+                <span key={tg} className="text-[11px] text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md">
+                  #{tg}
+                </span>
+              ))}
             </div>
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
-            {!task.eliminata_at ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setActiveTimerTaskId(isTimerRunning ? null : task.id)}
-                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
-                    isTimerRunning
-                      ? 'bg-rose-600 text-white border-rose-600'
-                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                  }`}
-                >
-                  {isTimerRunning ? '⏹' : '▶'} {formatDuration(task.tempo_impiegato_sec)}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => toggleAudioRecording(task.id)}
-                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
-                    isRecordingAudio && recordingTaskId === task.id
-                      ? 'bg-rose-600 text-white border-rose-600'
-                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                  }`}
-                >
-                  {isRecordingAudio && recordingTaskId === task.id ? '⏹ Stop' : '🎤 Audio'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleDuplicateTask(task)}
-                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50"
-                >
-                  Duplica
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditingTask({ ...task })}
-                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50"
-                >
-                  Modifica
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleMoveToTrash(task)}
-                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-rose-600 border border-slate-200 hover:bg-rose-50"
-                >
-                  🗑
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => handleRestoreFromTrash(task)}
-                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700"
-                >
-                  Ripristina
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleDeletePermanently(task.id)}
-                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-600 text-white hover:bg-rose-700"
-                >
-                  Elimina
-                </button>
-              </>
-            )}
-          </div>
+          )}
         </div>
+      </div>
 
-        {/* Sotto-attività */}
-        {!compactView && subs.length > 0 && (
-          <div className="pl-8 space-y-1 pt-1">
-            {subs.map((sub) => (
-              <label key={sub.id} className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(sub.done)}
-                  onChange={() => handleToggleSubtask(task, sub.id)}
-                  className="rounded border-slate-300"
-                />
-                <span className={sub.done ? 'line-through text-slate-400' : ''}>{sub.titolo}</span>
-              </label>
-            ))}
-          </div>
-        )}
-
-        {/* Allegati */}
-        {!compactView && taskAttachments.length > 0 && (
-          <div className="pl-8 flex flex-wrap gap-2 pt-1">
-            {taskAttachments.map((att) => (
-              <div key={att.id} className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-xs">
-                {att.tipo === 'audio' ? (
-                  <audio controls src={att.data_url} className="h-7 max-w-[200px]" />
-                ) : att.tipo === 'image' ? (
-                  <button
-                    type="button"
-                    onClick={() => setLightboxMedia(att)}
-                    className="text-blue-600 hover:underline font-medium"
-                  >
-                    🖼 {att.nome_file}
-                  </button>
-                ) : (
-                  <a
-                    href={att.data_url}
-                    download={att.nome_file}
-                    className="text-slate-700 hover:underline"
-                  >
-                    📎 {att.nome_file}
-                  </a>
-                )}
-              </div>
-            ))}
-          </div>
+      {/* Barra pulsanti azione su riga dedicata e responsiva */}
+      <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-slate-100">
+        {!task.eliminata_at ? (
+          <>
+            <button
+              type="button"
+              onClick={() => setActiveTimerTaskId(isTimerRunning ? null : task.id)}
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+                isTimerRunning
+                  ? 'bg-rose-600 text-white border-rose-600'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              {isTimerRunning ? '⏹' : '▶'} {formatDuration(task.tempo_impiegato_sec)}
+            </button>
+            <button
+              type="button"
+              onClick={() => toggleAudioRecording(task.id)}
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+                isRecordingAudio && recordingTaskId === task.id
+                  ? 'bg-rose-600 text-white border-rose-600'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              {isRecordingAudio && recordingTaskId === task.id ? '⏹ Stop' : '🎤 Audio'}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleDuplicateTask(task)}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50"
+            >
+              Duplica
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditingTask({ ...task })}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50"
+            >
+              Modifica
+            </button>
+            <button
+              type="button"
+              onClick={() => handleMoveToTrash(task)}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-rose-600 border border-slate-200 hover:bg-rose-50"
+            >
+              🗑
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => handleRestoreFromTrash(task)}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700"
+            >
+              Ripristina
+            </button>
+            <button
+              type="button"
+              onClick={() => handleDeletePermanently(task.id)}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-600 text-white hover:bg-rose-700"
+            >
+              Elimina
+            </button>
+          </>
         )}
       </div>
-    );
-  }
+
+      {/* Sotto-attività */}
+      {!compactView && subs.length > 0 && (
+        <div className="pl-2 space-y-1 pt-1">
+          {subs.map((sub) => (
+            <label key={sub.id} className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(sub.done)}
+                onChange={() => handleToggleSubtask(task, sub.id)}
+                className="rounded border-slate-300"
+              />
+              <span className={sub.done ? 'line-through text-slate-400' : ''}>{sub.titolo}</span>
+            </label>
+          ))}
+        </div>
+      )}
+
+      {/* Allegati */}
+      {!compactView && taskAttachments.length > 0 && (
+        <div className="flex flex-wrap gap-2 pt-1">
+          {taskAttachments.map((att) => (
+            <div key={att.id} className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-xs max-w-full">
+              {att.tipo === 'audio' ? (
+                <audio controls src={att.data_url} className="h-7 max-w-full" />
+              ) : att.tipo === 'image' ? (
+                <button
+                  type="button"
+                  onClick={() => setLightboxMedia(att)}
+                  className="text-blue-600 hover:underline font-medium truncate"
+                >
+                  🖼 {att.nome_file}
+                </button>
+              ) : (
+                <a
+                  href={att.data_url}
+                  download={att.nome_file}
+                  className="text-slate-700 hover:underline truncate"
+                >
+                  📎 {att.nome_file}
+                </a>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
   // ============================================================================
   // VISTA CALENDARIO
@@ -1884,36 +1884,38 @@ export default function App() {
 
             {/* Inserimento rapido */}
             {activeTab !== 'cestino' && (
-              <form
-                onSubmit={handleQuickAdd}
-                className="bg-white rounded-2xl border border-slate-200 p-3 shadow-sm flex items-center gap-2"
-              >
-                <input
-                  type="text"
-                  value={quickTitle}
-                  onChange={(e) => setQuickTitle(e.target.value)}
-                  placeholder="Inserimento rapido (es. Comprare latte #spesa @Giulia)..."
-                  className="flex-1 rounded-xl border border-slate-200 px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    startVoiceDictation((txt) =>
-                      setQuickTitle((prev) => (prev ? `${prev} ${txt}` : txt))
-                    )
-                  }
-                  title="Dettatura vocale"
-                  className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-sm"
-                >
-                  🎤
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800"
-                >
-                  Aggiungi
-                </button>
-              </form>
+<form
+  onSubmit={handleQuickAdd}
+  className="bg-white rounded-2xl border border-slate-200 p-3 shadow-sm flex flex-wrap sm:flex-nowrap items-center gap-2"
+>
+  <input
+    type="text"
+    value={quickTitle}
+    onChange={(e) => setQuickTitle(e.target.value)}
+    placeholder="Inserimento rapido (es. Comprare latte #spesa @Giulia)..."
+    className="w-full sm:flex-1 min-w-0 rounded-xl border border-slate-200 px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+  />
+  <div className="flex items-center gap-2 w-full sm:w-auto justify-end shrink-0">
+    <button
+      type="button"
+      onClick={() =>
+        startVoiceDictation((txt) =>
+          setQuickTitle((prev) => (prev ? `${prev} ${txt}` : txt))
+        )
+      }
+      title="Dettatura vocale"
+      className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-sm shrink-0"
+    >
+      🎤
+    </button>
+    <button
+      type="submit"
+      className="px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 shrink-0"
+    >
+      Aggiungi
+    </button>
+  </div>
+</form>
             )}
 
             {/* Barra filtri */}
