@@ -1759,7 +1759,7 @@ export default function App() {
   // LAYOUT PRINCIPALE APPLICAZIONE
   // ============================================================================
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 pb-12">
+    <div className="min-h-screen bg-slate-50 text-slate-900 pb-12 overflow-x-hidden"">
       {/* Header */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
         <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
