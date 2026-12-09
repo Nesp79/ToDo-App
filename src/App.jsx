@@ -5,6 +5,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 // ============================================================================
 const FALLBACK_RENDER_API_URL = 'https://todo-app-api-i7po.onrender.com';
 const DEFAULT_API_URL = import.meta?.env?.VITE_API_URL || FALLBACK_RENDER_API_URL;
+const VAPID_PUBLIC_KEY = import.meta?.env?.VITE_VAPID_PUBLIC_KEY || '';
 const DB_NAME = 'todo_family_pwa_db';
 const DB_VERSION = 1;
 const SESSION_KEY = 'todo_family_session_v1';
@@ -13,7 +14,6 @@ const API_URL_KEY = 'todo_family_api_url_v1';
 const STATI = ['Aperta', 'In corso', 'Posticipata', 'Completata', 'Annullata'];
 const PRIORITA = ['Bassa', 'Media', 'Alta', 'Urgente'];
 const RUOLI = ['Admin', 'Membro', 'Bambino'];
-const COLORI_PROFILO = ['#2563EB', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6', '#EC4899', '#06B6D4'];
 
 const PRIORITA_STYLES = {
   Bassa: 'bg-slate-100 text-slate-700 border-slate-200',
@@ -73,7 +73,7 @@ async function loadLocalState() {
 }
 
 // ============================================================================
-// UTILITY DATE, FORMATTAZIONE, RICORRENZE E PULIZIA MEDIA
+// UTILITY DATE, FORMATTAZIONE, RICORRENZE, PROMEMORIA E WEB PUSH
 // ============================================================================
 function todayISO() {
   return new Date().toISOString().slice(0, 10);
@@ -86,6 +86,35 @@ function toLocalISO(dateObj) {
   return `${y}-${m}-${d}`;
 }
 
+function getMondayISO(dateObj = new Date()) {
+  const day = dateObj.getDay();
+  const diff = day === 0 ? -6 : 1 - day;
+  const mon = new Date(dateObj);
+  mon.setDate(dateObj.getDate() + diff);
+  return toLocalISO(mon);
+}
+
+function getWeekDays(startIso) {
+  const base = new Date(`${startIso}T12:00:00`);
+  const labels = ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'];
+  return Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(base);
+    d.setDate(base.getDate() + i);
+    return {
+      iso: toLocalISO(d),
+      dayName: labels[i],
+      dayNumber: d.getDate(),
+      monthShort: d.toLocaleDateString('it-IT', { month: 'short' }),
+    };
+  });
+}
+
+function shiftWeek(startIso, deltaWeeks) {
+  const d = new Date(`${startIso}T12:00:00`);
+  d.setDate(d.getDate() + deltaWeeks * 7);
+  return toLocalISO(d);
+}
+
 function formatDuration(sec = 0) {
   const s = Math.max(0, Number(sec) || 0);
   const h = Math.floor(s / 3600);
@@ -95,15 +124,94 @@ function formatDuration(sec = 0) {
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
 }
 
+function getRecurrenceUnitLabel(tipo, interval = 1) {
+  const n = Math.max(1, Number(interval) || 1);
+  const map = {
+    ore: n === 1 ? 'ora' : 'ore',
+    giornaliera: n === 1 ? 'giorno' : 'giorni',
+    settimanale: n === 1 ? 'settimana' : 'settimane',
+    mensile: n === 1 ? 'mese' : 'mesi',
+    annuale: n === 1 ? 'anno' : 'anni',
+  };
+  return map[tipo] || null;
+}
+
+function formatRecurrenceSummary(ricorrenza) {
+  const tipo = ricorrenza?.tipo || 'nessuna';
+  const n = Math.max(1, Number(ricorrenza?.intervallo) || 1);
+  if (tipo === 'nessuna') return 'Nessuna ricorrenza';
+  if (tipo === 'ore') return `Alert / ripetizione ogni ${n} ${n === 1 ? 'ora' : 'ore'}`;
+  const unit = getRecurrenceUnitLabel(tipo, n);
+  return unit ? `Ogni ${n} ${unit}` : `Ricorrenza: ${tipo}`;
+}
+
 function computeNextRecurrenceDate(currentDate, ricorrenza) {
   if (!ricorrenza || !ricorrenza.tipo || ricorrenza.tipo === 'nessuna') return null;
   const d = currentDate ? new Date(`${currentDate}T12:00:00`) : new Date();
   const intervallo = Math.max(1, Number(ricorrenza.intervallo || 1));
+  if (ricorrenza.tipo === 'ore') d.setHours(d.getHours() + intervallo);
   if (ricorrenza.tipo === 'giornaliera') d.setDate(d.getDate() + intervallo);
   if (ricorrenza.tipo === 'settimanale') d.setDate(d.getDate() + 7 * intervallo);
   if (ricorrenza.tipo === 'mensile') d.setMonth(d.getMonth() + intervallo);
   if (ricorrenza.tipo === 'annuale') d.setFullYear(d.getFullYear() + intervallo);
   return d.toISOString().slice(0, 10);
+}
+
+function getReminderUnitLabel(unita, valore = 1) {
+  const n = Math.max(1, Number(valore) || 1);
+  const map = {
+    minuti: n === 1 ? 'minuto' : 'minuti',
+    ore: n === 1 ? 'ora' : 'ore',
+    giorni: n === 1 ? 'giorno' : 'giorni',
+    settimane: n === 1 ? 'settimana' : 'settimane',
+  };
+  return map[unita] || 'minuti';
+}
+
+function getReminderDate(dataScadenza, oraScadenza, promemoria) {
+  if (!promemoria?.attivo || !dataScadenza) return null;
+  const timePart = oraScadenza && /^\d{2}:\d{2}$/.test(oraScadenza) ? oraScadenza : '09:00';
+  const due = new Date(`${dataScadenza}T${timePart}:00`);
+  if (Number.isNaN(due.getTime())) return null;
+
+  const n = Math.max(1, Number(promemoria.valore) || 1);
+  const multMap = {
+    minuti: 60 * 1000,
+    ore: 60 * 60 * 1000,
+    giorni: 24 * 60 * 60 * 1000,
+    settimane: 7 * 24 * 60 * 60 * 1000,
+  };
+  const msBefore = n * (multMap[promemoria.unita] || 60 * 1000);
+  return new Date(due.getTime() - msBefore);
+}
+
+function formatReminderSummary(task) {
+  const p = task?.promemoria;
+  if (!p?.attivo) return null;
+  const n = Math.max(1, Number(p.valore) || 1);
+  const unitLabel = getReminderUnitLabel(p.unita, n);
+  const remDate = getReminderDate(task.data_scadenza, task.ora_scadenza, p);
+
+  if (!remDate) return `Promemoria ${n} ${unitLabel} prima`;
+
+  const formatted = remDate.toLocaleString('it-IT', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  return `Promemoria ${n} ${unitLabel} prima (${formatted})`;
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
 }
 
 function isMediaExpired(task, attachment, cleanupConfig) {
@@ -159,6 +267,7 @@ function createEmptyTask(userId, defaultCategoryId) {
     durata_stimata_min: 0,
     tempo_impiegato_sec: 0,
     ricorrenza: { tipo: 'nessuna', intervallo: 1 },
+    promemoria: { attivo: false, valore: 30, unita: 'minuti' },
     sottoattivita: [],
     tag: [],
     commenti: [],
@@ -224,10 +333,19 @@ export default function App() {
 
   const [quickTitle, setQuickTitle] = useState('');
   const [editingTask, setEditingTask] = useState(null);
+  const [taskModalTab, setTaskModalTab] = useState('Principale'); // 'Principale' | 'AltriDati' | 'SottoAttività'
   const [newSubtaskTitle, setNewSubtaskTitle] = useState('');
-  const [newCommentText, setNewCommentText] = useState('');
+  const [editingSubtaskId, setEditingSubtaskId] = useState(null);
+  const [editingSubtaskText, setEditingSubtaskText] = useState('');
   const [lightboxMedia, setLightboxMedia] = useState(null);
   const [toast, setToast] = useState(null);
+
+  // --- Notifiche Push Mobile ---
+  const [pushStatus, setPushStatus] = useState(() =>
+    typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
+  );
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const notifiedRemindersRef = useRef(new Set());
 
   // --- Impostazioni ---
   const [newUserForm, setNewUserForm] = useState({ nome: '', ruolo: 'Membro', pin: '', colore: '#10B981' });
@@ -238,8 +356,9 @@ export default function App() {
   const [activeTimerTaskId, setActiveTimerTaskId] = useState(null);
 
   // --- Calendario ---
-  const [calendarMode, setCalendarMode] = useState('month');
+  const [calendarMode, setCalendarMode] = useState('week'); // 'week' | 'month'
   const [calendarCursor, setCalendarCursor] = useState(() => new Date());
+  const [weekStartDate, setWeekStartDate] = useState(() => getMondayISO(new Date()));
 
   // --- Registrazione Audio ---
   const [isRecordingAudio, setIsRecordingAudio] = useState(false);
@@ -266,6 +385,19 @@ export default function App() {
     const clean = (nextUrl || '').trim().replace(/\/$/, '');
     setApiUrl(clean);
     localStorage.setItem(API_URL_KEY, clean);
+  }
+
+  function openTaskModal(taskObj) {
+    setEditingTask({
+      ...taskObj,
+      ricorrenza: taskObj.ricorrenza || { tipo: 'nessuna', intervallo: 1 },
+      promemoria: taskObj.promemoria || { attivo: false, valore: 30, unita: 'minuti' },
+      sottoattivita: taskObj.sottoattivita || [],
+    });
+    setTaskModalTab('Principale');
+    setEditingSubtaskId(null);
+    setEditingSubtaskText('');
+    setNewSubtaskTitle('');
   }
 
   // ============================================================================
@@ -306,6 +438,122 @@ export default function App() {
     if (!res.ok) throw new Error(data.error || `Errore HTTP ${res.status}`);
     return data;
   }
+
+  // ============================================================================
+  // REGISTRAZIONE SERVICE WORKER E NOTIFICHE PUSH (ANCHE AD APP CHIUSA)
+  // ============================================================================
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    navigator.serviceWorker
+      .register('/sw.js')
+      .then(async (reg) => {
+        if ('pushManager' in reg) {
+          const existingSub = await reg.pushManager.getSubscription();
+          setPushSubscribed(Boolean(existingSub));
+        }
+      })
+      .catch(() => {
+        // Service worker opzionale in dev
+      });
+  }, []);
+
+  async function handleEnableMobilePush() {
+    if (typeof Notification === 'undefined' || !('serviceWorker' in navigator)) {
+      showToast('Le notifiche push non sono supportate su questo browser. Su iPhone aggiungi prima la PWA alla schermata Home.', 'warning');
+      return;
+    }
+
+    try {
+      const permission = await Notification.requestPermission();
+      setPushStatus(permission);
+
+      if (permission !== 'granted') {
+        showToast('Permesso notifiche negato sul dispositivo', 'warning');
+        return;
+      }
+
+      const reg = await navigator.serviceWorker.ready;
+      if (!('pushManager' in reg)) {
+        showToast('Notifiche locali abilitate (Push Manager non disponibile)', 'info');
+        return;
+      }
+
+      // Recupera eventuale chiave pubblica VAPID dal backend o da VITE_VAPID_PUBLIC_KEY
+      let vapidKey = VAPID_PUBLIC_KEY;
+      if (!vapidKey && apiUrl) {
+        try {
+          const cfg = await apiFetch('/api/push/vapid-public-key');
+          vapidKey = cfg.publicKey || '';
+        } catch {
+          // Fallback se endpoint non ancora configurato
+        }
+      }
+
+      if (!vapidKey) {
+        showToast('Notifiche autorizzate sul telefono! Configura VITE_VAPID_PUBLIC_KEY sul server per riceverle anche ad app chiusa.', 'info');
+        return;
+      }
+
+      const subscription = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(vapidKey),
+      });
+
+      if (apiUrl && session?.token && !session.token.startsWith('local-')) {
+        await apiFetch('/api/push/subscribe', {
+          method: 'POST',
+          body: JSON.stringify({
+            userId: currentUser?.id,
+            subscription,
+          }),
+        });
+      }
+
+      setPushSubscribed(true);
+      showToast('Notifiche sul cellulare attivate (anche ad app chiusa)!', 'success');
+    } catch (err) {
+      showToast(err.message || 'Errore attivazione notifiche push', 'error');
+    }
+  }
+
+  // Controllo periodico locale dei promemoria mentre l'app è aperta
+  useEffect(() => {
+    if (!currentUser) return;
+    const checkReminders = () => {
+      const now = Date.now();
+      tasks.forEach((task) => {
+        if (task.eliminata_at || task.stato === 'Completata' || task.stato === 'Annullata') return;
+        if (!task.promemoria?.attivo) return;
+        const remDate = getReminderDate(task.data_scadenza, task.ora_scadenza, task.promemoria);
+        if (!remDate) return;
+
+        const key = `${task.id}_${remDate.getTime()}`;
+        if (notifiedRemindersRef.current.has(key)) return;
+
+        const diff = now - remDate.getTime();
+        if (diff >= 0 && diff <= 24 * 60 * 60 * 1000) {
+          notifiedRemindersRef.current.add(key);
+          showToast(`⏰ Promemoria: "${task.titolo}"`, 'info');
+          if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            navigator.serviceWorker?.ready
+              .then((reg) => {
+                reg.showNotification('Family ToDo - Promemoria', {
+                  body: `${task.titolo}${task.ora_scadenza ? ` (ore ${task.ora_scadenza})` : ''}`,
+                  tag: key,
+                });
+              })
+              .catch(() => {
+                new Notification('Family ToDo - Promemoria', { body: task.titolo });
+              });
+          }
+        }
+      });
+    };
+
+    checkReminders();
+    const interval = setInterval(checkReminders, 30000);
+    return () => clearInterval(interval);
+  }, [tasks, currentUser]);
 
   // ============================================================================
   // CARICAMENTO INIZIALE E SINCRONIZZAZIONE
@@ -562,6 +810,9 @@ export default function App() {
       gruppo_id: isPrivata ? null : taskObj.gruppo_id || 'grp_family',
       assegnatari_ids: isPrivata ? [taskObj.creatore_id] : taskObj.assegnatari_ids || [],
       chiunque_gruppo: isPrivata ? false : Boolean(taskObj.chiunque_gruppo),
+      reminder_at: taskObj.promemoria?.attivo
+        ? getReminderDate(taskObj.data_scadenza, taskObj.ora_scadenza, taskObj.promemoria)?.toISOString() || null
+        : null,
       updated_at: new Date().toISOString(),
     };
 
@@ -662,6 +913,21 @@ export default function App() {
         await handleCompleteTask(updatedTask);
       }
     }
+  }
+
+  function handleSaveEditedSubtask(subId) {
+    if (!editingTask) return;
+    const clean = editingSubtaskText.trim();
+    if (clean) {
+      setEditingTask({
+        ...editingTask,
+        sottoattivita: (editingTask.sottoattivita || []).map((s) =>
+          s.id === subId ? { ...s, titolo: clean } : s
+        ),
+      });
+    }
+    setEditingSubtaskId(null);
+    setEditingSubtaskText('');
   }
 
   function handleDuplicateTask(task) {
@@ -1193,235 +1459,244 @@ export default function App() {
   // ============================================================================
   // RENDER CARD ATTIVITÀ
   // ============================================================================
-function renderTaskCard(task) {
-  const today = todayISO();
-  const isOverdue =
-    task.stato !== 'Completata' &&
-    task.stato !== 'Annullata' &&
-    task.data_scadenza &&
-    task.data_scadenza < today;
-  const isToday = task.data_scadenza === today;
-  const group = groups.find((g) => g.id === task.gruppo_id);
-  const category = categories.find((c) => c.id === task.tipologia_id);
-  const taskAttachments = attachments.filter((a) => a.task_id === task.id);
-  const isTimerRunning = activeTimerTaskId === task.id;
-  const subs = task.sottoattivita || [];
+  function renderTaskCard(task) {
+    const today = todayISO();
+    const isOverdue =
+      task.stato !== 'Completata' &&
+      task.stato !== 'Annullata' &&
+      task.data_scadenza &&
+      task.data_scadenza < today;
+    const isToday = task.data_scadenza === today;
+    const group = groups.find((g) => g.id === task.gruppo_id);
+    const category = categories.find((c) => c.id === task.tipologia_id);
+    const taskAttachments = attachments.filter((a) => a.task_id === task.id);
+    const isTimerRunning = activeTimerTaskId === task.id;
+    const subs = task.sottoattivita || [];
+    const reminderText = formatReminderSummary(task);
 
-  return (
-    <div
-      key={task.id}
-      className={`bg-white rounded-2xl border transition overflow-hidden ${
-        isOverdue ? 'border-rose-300' : 'border-slate-200'
-      } ${compactView ? 'p-3' : 'p-4'} shadow-sm space-y-2.5`}
-    >
-      <div className="flex items-start gap-3 min-w-0">
-        {!task.eliminata_at && (
-          <button
-            type="button"
-            onClick={() => handleCompleteTask(task)}
-            title="Completa attività"
-            className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition ${
-              task.stato === 'Completata'
-                ? 'bg-emerald-600 border-emerald-600 text-white'
-                : 'border-slate-300 hover:border-blue-600'
-            }`}
-          >
-            {task.stato === 'Completata' ? '✓' : ''}
-          </button>
-        )}
-
-        <div className="min-w-0 flex-1 space-y-1.5">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <h3
-              className={`font-semibold text-slate-900 break-words ${
-                compactView ? 'text-sm' : 'text-base'
-              } ${task.stato === 'Completata' ? 'line-through text-slate-400' : ''}`}
-            >
-              {task.titolo}
-            </h3>
-            <span
-              className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
-                STATO_STYLES[task.stato] || STATO_STYLES.Aperta
+    return (
+      <div
+        key={task.id}
+        className={`bg-white rounded-2xl border transition overflow-hidden ${
+          isOverdue ? 'border-rose-300' : 'border-slate-200'
+        } ${compactView ? 'p-3' : 'p-4'} shadow-sm space-y-2.5`}
+      >
+        <div className="flex items-start gap-3 min-w-0">
+          {!task.eliminata_at && (
+            <button
+              type="button"
+              onClick={() => handleCompleteTask(task)}
+              title="Completa attività"
+              className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition ${
+                task.stato === 'Completata'
+                  ? 'bg-emerald-600 border-emerald-600 text-white'
+                  : 'border-slate-300 hover:border-blue-600'
               }`}
             >
-              {task.stato}
-            </span>
-            <span
-              className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
-                PRIORITA_STYLES[task.priorita] || PRIORITA_STYLES.Media
-              }`}
-            >
-              {task.priorita}
-            </span>
-            {task.visibilita === 'Privata' && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-purple-50 text-purple-700 border border-purple-200">
-                Privata
-              </span>
-            )}
-            {group && task.visibilita !== 'Privata' && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                {group.nome}
-              </span>
-            )}
-            {category && (
-              <span
-                className="text-[11px] font-medium px-2 py-0.5 rounded-full text-white"
-                style={{ backgroundColor: category.colore || '#10B981' }}
+              {task.stato === 'Completata' ? '✓' : ''}
+            </button>
+          )}
+
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <h3
+                className={`font-semibold text-slate-900 break-words ${
+                  compactView ? 'text-sm' : 'text-base'
+                } ${task.stato === 'Completata' ? 'line-through text-slate-400' : ''}`}
               >
-                {category.nome}
-              </span>
-            )}
-            {task.data_scadenza && (
+                {task.titolo}
+              </h3>
               <span
-                className={`text-xs font-medium ${
-                  isOverdue ? 'text-rose-600 font-semibold' : isToday ? 'text-blue-600' : 'text-slate-500'
+                className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+                  STATO_STYLES[task.stato] || STATO_STYLES.Aperta
                 }`}
               >
-                📅 {task.data_scadenza} {task.ora_scadenza ? `· ${task.ora_scadenza}` : ''}
+                {task.stato}
               </span>
-            )}
-            {task.ricorrenza?.tipo && task.ricorrenza.tipo !== 'nessuna' && (
-              <span className="text-[11px] text-indigo-600 font-medium">
-                🔁 {task.ricorrenza.tipo}
+              <span
+                className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+                  PRIORITA_STYLES[task.priorita] || PRIORITA_STYLES.Media
+                }`}
+              >
+                {task.priorita}
               </span>
-            )}
-          </div>
-
-          {!compactView && task.note && (
-            <p className="text-sm text-slate-600 whitespace-pre-line break-words">{task.note}</p>
-          )}
-
-          {(task.tag || []).length > 0 && (
-            <div className="flex flex-wrap gap-1.5 pt-0.5">
-              {task.tag.map((tg) => (
-                <span key={tg} className="text-[11px] text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md">
-                  #{tg}
+              {task.visibilita === 'Privata' && (
+                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-purple-50 text-purple-700 border border-purple-200">
+                  Privata
                 </span>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Barra pulsanti azione su riga dedicata e responsiva */}
-      <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-slate-100">
-        {!task.eliminata_at ? (
-          <>
-            <button
-              type="button"
-              onClick={() => setActiveTimerTaskId(isTimerRunning ? null : task.id)}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
-                isTimerRunning
-                  ? 'bg-rose-600 text-white border-rose-600'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              {isTimerRunning ? '⏹' : '▶'} {formatDuration(task.tempo_impiegato_sec)}
-            </button>
-            <button
-              type="button"
-              onClick={() => toggleAudioRecording(task.id)}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
-                isRecordingAudio && recordingTaskId === task.id
-                  ? 'bg-rose-600 text-white border-rose-600'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              {isRecordingAudio && recordingTaskId === task.id ? '⏹ Stop' : '🎤 Audio'}
-            </button>
-            <button
-              type="button"
-              onClick={() => handleDuplicateTask(task)}
-              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50"
-            >
-              Duplica
-            </button>
-            <button
-              type="button"
-              onClick={() => setEditingTask({ ...task })}
-              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50"
-            >
-              Modifica
-            </button>
-            <button
-              type="button"
-              onClick={() => handleMoveToTrash(task)}
-              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-rose-600 border border-slate-200 hover:bg-rose-50"
-            >
-              🗑
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              type="button"
-              onClick={() => handleRestoreFromTrash(task)}
-              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700"
-            >
-              Ripristina
-            </button>
-            <button
-              type="button"
-              onClick={() => handleDeletePermanently(task.id)}
-              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-600 text-white hover:bg-rose-700"
-            >
-              Elimina
-            </button>
-          </>
-        )}
-      </div>
-
-      {/* Sotto-attività */}
-      {!compactView && subs.length > 0 && (
-        <div className="pl-2 space-y-1 pt-1">
-          {subs.map((sub) => (
-            <label key={sub.id} className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={Boolean(sub.done)}
-                onChange={() => handleToggleSubtask(task, sub.id)}
-                className="rounded border-slate-300"
-              />
-              <span className={sub.done ? 'line-through text-slate-400' : ''}>{sub.titolo}</span>
-            </label>
-          ))}
-        </div>
-      )}
-
-      {/* Allegati */}
-      {!compactView && taskAttachments.length > 0 && (
-        <div className="flex flex-wrap gap-2 pt-1">
-          {taskAttachments.map((att) => (
-            <div key={att.id} className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-xs max-w-full">
-              {att.tipo === 'audio' ? (
-                <audio controls src={att.data_url} className="h-7 max-w-full" />
-              ) : att.tipo === 'image' ? (
-                <button
-                  type="button"
-                  onClick={() => setLightboxMedia(att)}
-                  className="text-blue-600 hover:underline font-medium truncate"
+              )}
+              {group && task.visibilita !== 'Privata' && (
+                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                  {group.nome}
+                </span>
+              )}
+              {category && (
+                <span
+                  className="text-[11px] font-medium px-2 py-0.5 rounded-full text-white"
+                  style={{ backgroundColor: category.colore || '#10B981' }}
                 >
-                  🖼 {att.nome_file}
-                </button>
-              ) : (
-                <a
-                  href={att.data_url}
-                  download={att.nome_file}
-                  className="text-slate-700 hover:underline truncate"
+                  {category.nome}
+                </span>
+              )}
+              {task.data_scadenza && (
+                <span
+                  className={`text-xs font-medium ${
+                    isOverdue ? 'text-rose-600 font-semibold' : isToday ? 'text-blue-600' : 'text-slate-500'
+                  }`}
                 >
-                  📎 {att.nome_file}
-                </a>
+                  📅 {task.data_scadenza} {task.ora_scadenza ? `· ${task.ora_scadenza}` : ''}
+                </span>
+              )}
+              {task.ricorrenza?.tipo && task.ricorrenza.tipo !== 'nessuna' && (
+                <span className="text-[11px] text-indigo-600 font-medium">
+                  🔁 {formatRecurrenceSummary(task.ricorrenza)}
+                </span>
+              )}
+              {reminderText && (
+                <span className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full font-medium">
+                  ⏰ {reminderText}
+                </span>
               )}
             </div>
-          ))}
+
+            {!compactView && task.note && (
+              <p className="text-sm text-slate-600 whitespace-pre-line break-words">{task.note}</p>
+            )}
+
+            {(task.tag || []).length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {task.tag.map((tg) => (
+                  <span key={tg} className="text-[11px] text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md">
+                    #{tg}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
-      )}
-    </div>
-  );
-}
+
+        {/* Barra pulsanti azione su riga dedicata e responsiva */}
+        <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-slate-100">
+          {!task.eliminata_at ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveTimerTaskId(isTimerRunning ? null : task.id)}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+                  isTimerRunning
+                    ? 'bg-rose-600 text-white border-rose-600'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {isTimerRunning ? '⏹' : '▶'} {formatDuration(task.tempo_impiegato_sec)}
+              </button>
+              <button
+                type="button"
+                onClick={() => toggleAudioRecording(task.id)}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+                  isRecordingAudio && recordingTaskId === task.id
+                    ? 'bg-rose-600 text-white border-rose-600'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {isRecordingAudio && recordingTaskId === task.id ? '⏹ Stop' : '🎤 Audio'}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDuplicateTask(task)}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50"
+              >
+                Duplica
+              </button>
+              <button
+                type="button"
+                onClick={() => openTaskModal(task)}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50"
+              >
+                Modifica
+              </button>
+              <button
+                type="button"
+                onClick={() => handleMoveToTrash(task)}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-rose-600 border border-slate-200 hover:bg-rose-50"
+              >
+                🗑
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => handleRestoreFromTrash(task)}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700"
+              >
+                Ripristina
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDeletePermanently(task.id)}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-600 text-white hover:bg-rose-700"
+              >
+                Elimina
+              </button>
+            </>
+          )}
+        </div>
+
+        {/* Sotto-attività */}
+        {!compactView && subs.length > 0 && (
+          <div className="pl-2 space-y-1 pt-1">
+            {subs.map((sub) => (
+              <label key={sub.id} className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(sub.done)}
+                  onChange={() => handleToggleSubtask(task, sub.id)}
+                  className="rounded border-slate-300"
+                />
+                <span className={sub.done ? 'line-through text-slate-400' : ''}>{sub.titolo}</span>
+              </label>
+            ))}
+          </div>
+        )}
+
+        {/* Allegati */}
+        {!compactView && taskAttachments.length > 0 && (
+          <div className="flex flex-wrap gap-2 pt-1">
+            {taskAttachments.map((att) => (
+              <div
+                key={att.id}
+                className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-xs max-w-full"
+              >
+                {att.tipo === 'audio' ? (
+                  <audio controls src={att.data_url} className="h-7 max-w-full" />
+                ) : att.tipo === 'image' ? (
+                  <button
+                    type="button"
+                    onClick={() => setLightboxMedia(att)}
+                    className="text-blue-600 hover:underline font-medium truncate"
+                  >
+                    🖼 {att.nome_file}
+                  </button>
+                ) : (
+                  <a
+                    href={att.data_url}
+                    download={att.nome_file}
+                    className="text-slate-700 hover:underline truncate"
+                  >
+                    📎 {att.nome_file}
+                  </a>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   // ============================================================================
-  // VISTA CALENDARIO
+  // VISTA CALENDARIO (SETTIMANALE + MENSILE)
   // ============================================================================
   function renderCalendarView() {
     const year = calendarCursor.getFullYear();
@@ -1442,93 +1717,242 @@ function renderTaskCard(task) {
       tasksByDate.set(t.data_scadenza, list);
     });
 
+    const weekDays = getWeekDays(weekStartDate);
+
     return (
-      <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-lg font-bold text-slate-900 capitalize">
-            {calendarCursor.toLocaleDateString('it-IT', { month: 'long', year: 'numeric' })}
-          </h2>
-          <div className="flex items-center gap-2">
+      <div className="space-y-4">
+        {/* Barra superiore calendario: switcher Settimana / Mese + navigazione */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-sm flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex rounded-xl bg-slate-100 p-1">
             <button
               type="button"
-              onClick={() => setCalendarCursor(new Date(year, month - 1, 1))}
-              className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
+              onClick={() => setCalendarMode('week')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                calendarMode === 'week'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              ← Mese prec.
+              Settimana
             </button>
             <button
               type="button"
-              onClick={() => setCalendarCursor(new Date())}
-              className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
+              onClick={() => setCalendarMode('month')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                calendarMode === 'month'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              Oggi
-            </button>
-            <button
-              type="button"
-              onClick={() => setCalendarCursor(new Date(year, month + 1, 1))}
-              className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
-            >
-              Mese succ. →
+              Mese
             </button>
           </div>
-        </div>
 
-        <div className="grid grid-cols-7 gap-1.5 text-center text-xs font-semibold text-slate-500">
-          {['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'].map((d) => (
-            <div key={d} className="py-1">
-              {d}
-            </div>
-          ))}
-        </div>
-
-        <div className="grid grid-cols-7 gap-1.5">
-          {cells.map((dt, idx) => {
-            if (!dt) return <div key={`empty_${idx}`} className="min-h-[84px] bg-slate-50/50 rounded-xl" />;
-            const iso = toLocalISO(dt);
-            const dayTasks = tasksByDate.get(iso) || [];
-            const isToday = iso === todayISO();
-            return (
-              <div
-                key={iso}
-                className={`min-h-[84px] rounded-xl border p-1.5 space-y-1 ${
-                  isToday ? 'border-blue-500 bg-blue-50/30' : 'border-slate-200 bg-white'
-                }`}
+          {calendarMode === 'week' ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setWeekStartDate((prev) => shiftWeek(prev, -1))}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
               >
-                <div className="flex items-center justify-between">
-                  <span className={`text-xs font-semibold ${isToday ? 'text-blue-600' : 'text-slate-700'}`}>
-                    {dt.getDate()}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEditingTask({
-                        ...createEmptyTask(currentUser.id, categories[0]?.id),
-                        data_scadenza: iso,
-                      })
-                    }
-                    className="text-[11px] text-slate-400 hover:text-blue-600"
-                    title="Nuova attività in questa data"
-                  >
-                    +
-                  </button>
-                </div>
-                {dayTasks.slice(0, 3).map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setEditingTask({ ...t })}
-                    className="block w-full text-left text-[11px] truncate px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 hover:bg-blue-100"
-                  >
-                    {t.titolo}
-                  </button>
-                ))}
-                {dayTasks.length > 3 && (
-                  <div className="text-[10px] text-slate-500 px-1">+{dayTasks.length - 3} altre</div>
-                )}
-              </div>
-            );
-          })}
+                ← Sett. prec.
+              </button>
+              <button
+                type="button"
+                onClick={() => setWeekStartDate(getMondayISO(new Date()))}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
+              >
+                Oggi
+              </button>
+              <button
+                type="button"
+                onClick={() => setWeekStartDate((prev) => shiftWeek(prev, 1))}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
+              >
+                Sett. succ. →
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-bold text-slate-900 capitalize mr-1">
+                {calendarCursor.toLocaleDateString('it-IT', { month: 'long', year: 'numeric' })}
+              </span>
+              <button
+                type="button"
+                onClick={() => setCalendarCursor(new Date(year, month - 1, 1))}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
+              >
+                ←
+              </button>
+              <button
+                type="button"
+                onClick={() => setCalendarCursor(new Date())}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
+              >
+                Oggi
+              </button>
+              <button
+                type="button"
+                onClick={() => setCalendarCursor(new Date(year, month + 1, 1))}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
+              >
+                →
+              </button>
+            </div>
+          )}
         </div>
+
+        {calendarMode === 'week' ? (
+          <div className="grid grid-cols-1 md:grid-cols-7 gap-2.5">
+            {weekDays.map((day) => {
+              const isToday = day.iso === todayISO();
+              const dayTasks = (tasksByDate.get(day.iso) || []).sort((a, b) =>
+                (a.ora_scadenza || '99:99').localeCompare(b.ora_scadenza || '99:99')
+              );
+
+              return (
+                <div
+                  key={day.iso}
+                  className={`bg-white rounded-2xl border p-3 shadow-sm flex flex-col gap-2 min-w-0 ${
+                    isToday ? 'border-blue-500 ring-1 ring-blue-200' : 'border-slate-200'
+                  }`}
+                >
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                    <div className="flex items-baseline gap-1.5">
+                      <span
+                        className={`text-xs font-bold uppercase ${
+                          isToday ? 'text-blue-600' : 'text-slate-500'
+                        }`}
+                      >
+                        {day.dayName}
+                      </span>
+                      <span
+                        className={`text-sm font-bold ${
+                          isToday ? 'text-blue-700' : 'text-slate-900'
+                        }`}
+                      >
+                        {day.dayNumber} {day.monthShort}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openTaskModal({
+                          ...createEmptyTask(currentUser.id, categories[0]?.id),
+                          data_scadenza: day.iso,
+                        })
+                      }
+                      className="w-6 h-6 rounded-lg bg-slate-100 hover:bg-blue-600 hover:text-white text-slate-700 text-xs font-bold flex items-center justify-center transition"
+                      title="Nuova attività in questa data"
+                    >
+                      +
+                    </button>
+                  </div>
+
+                  {dayTasks.length === 0 ? (
+                    <p className="text-xs text-slate-400 py-2 text-center">Nessuna attività</p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {dayTasks.map((t) => {
+                        const cat = categories.find((c) => c.id === t.tipologia_id);
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => openTaskModal(t)}
+                            className="w-full text-left rounded-xl border border-slate-200 bg-slate-50 hover:bg-white p-2 transition space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              {t.ora_scadenza && (
+                                <span className="text-[11px] font-semibold text-blue-600">
+                                  {t.ora_scadenza}
+                                </span>
+                              )}
+                              {cat && (
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0 ml-auto"
+                                  style={{ backgroundColor: cat.colore || '#10B981' }}
+                                />
+                              )}
+                            </div>
+                            <p
+                              className={`text-xs font-semibold break-words leading-snug ${
+                                t.stato === 'Completata'
+                                  ? 'line-through text-slate-400'
+                                  : 'text-slate-800'
+                              }`}
+                            >
+                              {t.titolo}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-sm overflow-x-auto">
+            <div className="grid grid-cols-7 gap-1.5 text-center text-xs font-semibold text-slate-500 min-w-[540px]">
+              {['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'].map((d) => (
+                <div key={d} className="py-1">
+                  {d}
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-7 gap-1.5 min-w-[540px]">
+              {cells.map((dt, idx) => {
+                if (!dt) return <div key={`empty_${idx}`} className="min-h-[84px] bg-slate-50/50 rounded-xl" />;
+                const iso = toLocalISO(dt);
+                const dayTasks = tasksByDate.get(iso) || [];
+                const isToday = iso === todayISO();
+                return (
+                  <div
+                    key={iso}
+                    className={`min-h-[84px] rounded-xl border p-1.5 space-y-1 ${
+                      isToday ? 'border-blue-500 bg-blue-50/30' : 'border-slate-200 bg-white'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className={`text-xs font-semibold ${isToday ? 'text-blue-600' : 'text-slate-700'}`}>
+                        {dt.getDate()}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openTaskModal({
+                            ...createEmptyTask(currentUser.id, categories[0]?.id),
+                            data_scadenza: iso,
+                          })
+                        }
+                        className="text-[11px] text-slate-400 hover:text-blue-600"
+                        title="Nuova attività in questa data"
+                      >
+                        +
+                      </button>
+                    </div>
+                    {dayTasks.slice(0, 3).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => openTaskModal(t)}
+                        className="block w-full text-left text-[11px] truncate px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 hover:bg-blue-100"
+                      >
+                        {t.titolo}
+                      </button>
+                    ))}
+                    {dayTasks.length > 3 && (
+                      <div className="text-[10px] text-slate-500 px-1">+{dayTasks.length - 3} altre</div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -1539,9 +1963,33 @@ function renderTaskCard(task) {
   function renderSettingsView() {
     return (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Connessione Server & Backup */}
+        {/* Connessione Server, Notifiche Mobile & Backup */}
         <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-sm">
-          <h2 className="text-base font-bold text-slate-900">Server API & Sincronizzazione</h2>
+          <h2 className="text-base font-bold text-slate-900">Server API, Notifiche & Backup</h2>
+
+          {/* Notifiche Push su smartphone */}
+          <div className="rounded-xl border border-blue-100 bg-blue-50/60 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-slate-900">Notifiche sul cellulare</div>
+                <div className="text-[11px] text-slate-600">
+                  Ricevi i promemoria anche ad app chiusa (su iPhone installa prima la PWA su Home).
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleEnableMobilePush}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold shrink-0 transition ${
+                  pushSubscribed || pushStatus === 'granted'
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-blue-600 text-white hover:bg-blue-700'
+                }`}
+              >
+                {pushSubscribed ? 'Attive ✓' : pushStatus === 'granted' ? 'Riattiva Push' : 'Attiva notifiche'}
+              </button>
+            </div>
+          </div>
+
           <div className="space-y-1.5">
             <label className="block text-xs font-medium text-slate-600">URL Backend Render / Neon</label>
             <div className="flex gap-2">
@@ -1549,12 +1997,12 @@ function renderTaskCard(task) {
                 type="url"
                 value={apiUrl}
                 onChange={(e) => updateApiUrl(e.target.value)}
-                className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                className="flex-1 min-w-0 rounded-xl border border-slate-300 px-3 py-2 text-sm"
               />
               <button
                 type="button"
                 onClick={syncFromCloud}
-                className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
+                className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 shrink-0"
               >
                 Sincronizza ora
               </button>
@@ -1647,17 +2095,17 @@ function renderTaskCard(task) {
                 onChange={(e) =>
                   setNewUserForm({ ...newUserForm, pin: e.target.value.replace(/\D/g, '') })
                 }
-                className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm tracking-widest"
+                className="flex-1 min-w-0 rounded-xl border border-slate-300 px-3 py-2 text-sm tracking-widest"
               />
               <input
                 type="color"
                 value={newUserForm.colore}
                 onChange={(e) => setNewUserForm({ ...newUserForm, colore: e.target.value })}
-                className="w-12 h-[38px] rounded-xl border border-slate-300 p-1 cursor-pointer"
+                className="w-12 h-[38px] rounded-xl border border-slate-300 p-1 cursor-pointer shrink-0"
               />
               <button
                 type="submit"
-                className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
+                className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 shrink-0"
               >
                 Aggiungi
               </button>
@@ -1703,11 +2151,11 @@ function renderTaskCard(task) {
               placeholder="Nome nuovo gruppo..."
               value={newGroupName}
               onChange={(e) => setNewGroupName(e.target.value)}
-              className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              className="flex-1 min-w-0 rounded-xl border border-slate-300 px-3 py-2 text-sm"
             />
             <button
               type="submit"
-              className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+              className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 shrink-0"
             >
               Crea gruppo
             </button>
@@ -1735,17 +2183,17 @@ function renderTaskCard(task) {
               placeholder="Nuova tipologia..."
               value={newCategoryForm.nome}
               onChange={(e) => setNewCategoryForm({ ...newCategoryForm, nome: e.target.value })}
-              className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              className="flex-1 min-w-0 rounded-xl border border-slate-300 px-3 py-2 text-sm"
             />
             <input
               type="color"
               value={newCategoryForm.colore}
               onChange={(e) => setNewCategoryForm({ ...newCategoryForm, colore: e.target.value })}
-              className="w-12 h-[38px] rounded-xl border border-slate-300 p-1 cursor-pointer"
+              className="w-12 h-[38px] rounded-xl border border-slate-300 p-1 cursor-pointer shrink-0"
             />
             <button
               type="submit"
-              className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
+              className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 shrink-0"
             >
               Aggiungi
             </button>
@@ -1759,7 +2207,7 @@ function renderTaskCard(task) {
   // LAYOUT PRINCIPALE APPLICAZIONE
   // ============================================================================
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 pb-12 overflow-x-hidden"">
+    <div className="min-h-screen bg-slate-50 text-slate-900 pb-12 overflow-x-hidden">
       {/* Header */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
         <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -1811,7 +2259,7 @@ function renderTaskCard(task) {
             </button>
             <button
               type="button"
-              onClick={() => setEditingTask(createEmptyTask(currentUser.id, categories[0]?.id))}
+              onClick={() => openTaskModal(createEmptyTask(currentUser.id, categories[0]?.id))}
               className="px-3.5 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 shadow-sm"
             >
               + Nuova
@@ -1884,38 +2332,38 @@ function renderTaskCard(task) {
 
             {/* Inserimento rapido */}
             {activeTab !== 'cestino' && (
-<form
-  onSubmit={handleQuickAdd}
-  className="bg-white rounded-2xl border border-slate-200 p-3 shadow-sm flex flex-wrap sm:flex-nowrap items-center gap-2"
->
-  <input
-    type="text"
-    value={quickTitle}
-    onChange={(e) => setQuickTitle(e.target.value)}
-    placeholder="Inserimento rapido (es. Comprare latte #spesa @Giulia)..."
-    className="w-full sm:flex-1 min-w-0 rounded-xl border border-slate-200 px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-  />
-  <div className="flex items-center gap-2 w-full sm:w-auto justify-end shrink-0">
-    <button
-      type="button"
-      onClick={() =>
-        startVoiceDictation((txt) =>
-          setQuickTitle((prev) => (prev ? `${prev} ${txt}` : txt))
-        )
-      }
-      title="Dettatura vocale"
-      className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-sm shrink-0"
-    >
-      🎤
-    </button>
-    <button
-      type="submit"
-      className="px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 shrink-0"
-    >
-      Aggiungi
-    </button>
-  </div>
-</form>
+              <form
+                onSubmit={handleQuickAdd}
+                className="bg-white rounded-2xl border border-slate-200 p-3 shadow-sm flex flex-wrap sm:flex-nowrap items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={quickTitle}
+                  onChange={(e) => setQuickTitle(e.target.value)}
+                  placeholder="Inserimento rapido (es. Comprare latte #spesa @Giulia)..."
+                  className="w-full sm:flex-1 min-w-0 rounded-xl border border-slate-200 px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <div className="flex items-center gap-2 w-full sm:w-auto justify-end shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      startVoiceDictation((txt) =>
+                        setQuickTitle((prev) => (prev ? `${prev} ${txt}` : txt))
+                      )
+                    }
+                    title="Dettatura vocale"
+                    className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-sm shrink-0"
+                  >
+                    🎤
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 shrink-0"
+                  >
+                    Aggiungi
+                  </button>
+                </div>
+              </form>
             )}
 
             {/* Barra filtri */}
@@ -2015,10 +2463,11 @@ function renderTaskCard(task) {
         )}
       </main>
 
-      {/* Modale Creazione / Modifica Attività */}
+      {/* Modale Creazione / Modifica Attività suddivisa in 3 Tab */}
       {editingTask && (
-        <div className="fixed inset-0 z-40 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-xl p-5 space-y-4 shadow-xl my-auto">
+        <div className="fixed inset-0 z-40 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-xl p-4 sm:p-5 space-y-4 shadow-xl my-auto">
+            {/* Intestazione Modale */}
             <div className="flex items-center justify-between">
               <h2 className="text-base font-bold text-slate-900">
                 {tasks.some((t) => t.id === editingTask.id) ? 'Modifica attività' : 'Nuova attività'}
@@ -2026,239 +2475,527 @@ function renderTaskCard(task) {
               <button
                 type="button"
                 onClick={() => setEditingTask(null)}
-                className="text-slate-400 hover:text-slate-700 text-lg font-bold"
+                className="text-slate-400 hover:text-slate-700 text-lg font-bold px-1"
               >
                 ✕
               </button>
             </div>
 
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Titolo</label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={editingTask.titolo}
-                    onChange={(e) => setEditingTask({ ...editingTask, titolo: e.target.value })}
-                    placeholder="Titolo attività..."
-                    className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      startVoiceDictation((txt) =>
-                        setEditingTask((prev) => ({
-                          ...prev,
-                          titolo: prev.titolo ? `${prev.titolo} ${txt}` : txt,
-                        }))
-                      )
-                    }
-                    className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-sm"
-                  >
-                    🎤
-                  </button>
-                </div>
-              </div>
+            {/* Barra Tab: Principale | AltriDati | SottoAttività */}
+            <div className="flex border-b border-slate-200 gap-1 overflow-x-auto">
+              {[
+                { id: 'Principale', label: 'Principale' },
+                { id: 'AltriDati', label: 'AltriDati' },
+                {
+                  id: 'SottoAttività',
+                  label: `SottoAttività (${(editingTask.sottoattivita || []).length})`,
+                },
+              ].map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setTaskModalTab(t.id)}
+                  className={`px-3.5 py-2 text-xs sm:text-sm font-semibold border-b-2 whitespace-nowrap transition ${
+                    taskModalTab === t.id
+                      ? 'border-blue-600 text-blue-600'
+                      : 'border-transparent text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Note</label>
-                <textarea
-                  rows={2}
-                  value={editingTask.note || ''}
-                  onChange={(e) => setEditingTask({ ...editingTask, note: e.target.value })}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+            {/* TAB 1: Principale */}
+            {taskModalTab === 'Principale' && (
+              <div className="space-y-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Stato</label>
-                  <select
-                    value={editingTask.stato}
-                    onChange={(e) => setEditingTask({ ...editingTask, stato: e.target.value })}
-                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
-                  >
-                    {STATI.map((s) => (
-                      <option key={s} value={s}>
-                        {s}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Priorità</label>
-                  <select
-                    value={editingTask.priorita}
-                    onChange={(e) => setEditingTask({ ...editingTask, priorita: e.target.value })}
-                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
-                  >
-                    {PRIORITA.map((p) => (
-                      <option key={p} value={p}>
-                        {p}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Visibilità</label>
-                  <select
-                    value={editingTask.visibilita || 'Pubblica'}
-                    onChange={(e) => setEditingTask({ ...editingTask, visibilita: e.target.value })}
-                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
-                  >
-                    <option value="Pubblica">Pubblica</option>
-                    <option value="Privata">Privata</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Scadenza</label>
-                  <input
-                    type="date"
-                    value={editingTask.data_scadenza || ''}
-                    onChange={(e) => setEditingTask({ ...editingTask, data_scadenza: e.target.value })}
-                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Gruppo</label>
-                  <select
-                    value={editingTask.gruppo_id || 'grp_family'}
-                    onChange={(e) => setEditingTask({ ...editingTask, gruppo_id: e.target.value })}
-                    disabled={editingTask.visibilita === 'Privata'}
-                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm disabled:bg-slate-100"
-                  >
-                    {groups.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.nome}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Tipologia</label>
-                  <select
-                    value={editingTask.tipologia_id || ''}
-                    onChange={(e) => setEditingTask({ ...editingTask, tipologia_id: e.target.value || null })}
-                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
-                  >
-                    {categories.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.nome}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {/* Ricorrenza */}
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Ricorrenza</label>
-                  <select
-                    value={editingTask.ricorrenza?.tipo || 'nessuna'}
-                    onChange={(e) =>
-                      setEditingTask({
-                        ...editingTask,
-                        ricorrenza: { ...(editingTask.ricorrenza || { intervallo: 1 }), tipo: e.target.value },
-                      })
-                    }
-                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
-                  >
-                    <option value="nessuna">Nessuna</option>
-                    <option value="giornaliera">Giornaliera</option>
-                    <option value="settimanale">Settimanale</option>
-                    <option value="mensile">Mensile</option>
-                    <option value="annuale">Annuale</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Intervallo</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={editingTask.ricorrenza?.intervallo || 1}
-                    onChange={(e) =>
-                      setEditingTask({
-                        ...editingTask,
-                        ricorrenza: {
-                          ...(editingTask.ricorrenza || { tipo: 'nessuna' }),
-                          intervallo: Math.max(1, Number(e.target.value) || 1),
-                        },
-                      })
-                    }
-                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
-                  />
-                </div>
-              </div>
-
-              {/* Sotto-attività */}
-              <div className="space-y-2 border-t border-slate-100 pt-3">
-                <label className="block text-xs font-semibold text-slate-700">Sotto-attività</label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={newSubtaskTitle}
-                    onChange={(e) => setNewSubtaskTitle(e.target.value)}
-                    placeholder="Aggiungi sotto-attività..."
-                    className="flex-1 rounded-xl border border-slate-300 px-3 py-1.5 text-xs"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!newSubtaskTitle.trim()) return;
-                      const nextSubs = [
-                        ...(editingTask.sottoattivita || []),
-                        { id: `sub_${Date.now()}`, titolo: newSubtaskTitle.trim(), done: false },
-                      ];
-                      setEditingTask({ ...editingTask, sottoattivita: nextSubs });
-                      setNewSubtaskTitle('');
-                    }}
-                    className="px-3 py-1.5 rounded-xl bg-slate-800 text-white text-xs font-semibold"
-                  >
-                    +
-                  </button>
-                </div>
-                {(editingTask.sottoattivita || []).map((s) => (
-                  <div key={s.id} className="flex items-center justify-between text-xs py-1">
-                    <span className={s.done ? 'line-through text-slate-400' : ''}>{s.titolo}</span>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Titolo</label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={editingTask.titolo}
+                      onChange={(e) => setEditingTask({ ...editingTask, titolo: e.target.value })}
+                      placeholder="Titolo attività..."
+                      className="flex-1 min-w-0 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                    />
                     <button
                       type="button"
                       onClick={() =>
-                        setEditingTask({
-                          ...editingTask,
-                          sottoattivita: (editingTask.sottoattivita || []).filter((item) => item.id !== s.id),
-                        })
+                        startVoiceDictation((txt) =>
+                          setEditingTask((prev) => ({
+                            ...prev,
+                            titolo: prev.titolo ? `${prev.titolo} ${txt}` : txt,
+                          }))
+                        )
                       }
-                      className="text-rose-600"
+                      title="Dettatura vocale"
+                      className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-sm shrink-0"
                     >
-                      Rimuovi
+                      🎤
                     </button>
                   </div>
-                ))}
-              </div>
+                </div>
 
-              {/* Allegati */}
-              <div className="flex items-center justify-between border-t border-slate-100 pt-3">
-                <label className="text-xs font-semibold text-blue-600 cursor-pointer hover:underline">
-                  + Allega foto / file
-                  <input
-                    type="file"
-                    accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.txt"
-                    onChange={(e) => handleFileAttachment(editingTask.id, e)}
-                    className="hidden"
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-medium text-slate-600">
+                      Descrizione / Note attività
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        startVoiceDictation((txt) =>
+                          setEditingTask((prev) => ({
+                            ...prev,
+                            note: prev.note ? `${prev.note}\n${txt}` : txt,
+                          }))
+                        )
+                      }
+                      className="text-[11px] font-medium text-blue-600 hover:underline"
+                    >
+                      🎤 Detta note
+                    </button>
+                  </div>
+                  <textarea
+                    rows={5}
+                    value={editingTask.note || ''}
+                    onChange={(e) => setEditingTask({ ...editingTask, note: e.target.value })}
+                    placeholder="Inserisci dettagli, istruzioni o appunti sull'attività..."
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm leading-relaxed min-h-[120px]"
                   />
-                </label>
-                <span className="text-xs text-slate-400">
-                  {attachments.filter((a) => a.task_id === editingTask.id).length} allegati
-                </span>
-              </div>
-            </div>
+                </div>
 
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Stato</label>
+                    <select
+                      value={editingTask.stato}
+                      onChange={(e) => setEditingTask({ ...editingTask, stato: e.target.value })}
+                      className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm bg-white"
+                    >
+                      {STATI.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Priorità</label>
+                    <select
+                      value={editingTask.priorita}
+                      onChange={(e) => setEditingTask({ ...editingTask, priorita: e.target.value })}
+                      className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm bg-white"
+                    >
+                      {PRIORITA.map((p) => (
+                        <option key={p} value={p}>
+                          {p}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Data scadenza</label>
+                    <input
+                      type="date"
+                      value={editingTask.data_scadenza || ''}
+                      onChange={(e) => setEditingTask({ ...editingTask, data_scadenza: e.target.value })}
+                      className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Ora scadenza</label>
+                    <input
+                      type="time"
+                      value={editingTask.ora_scadenza || ''}
+                      onChange={(e) => setEditingTask({ ...editingTask, ora_scadenza: e.target.value })}
+                      className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 2: AltriDati (Gruppo, Visibilità, Tipologia, Ricorrenza con unità, Promemoria) */}
+            {taskModalTab === 'AltriDati' && (
+              <div className="space-y-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Visibilità</label>
+                    <select
+                      value={editingTask.visibilita || 'Pubblica'}
+                      onChange={(e) => setEditingTask({ ...editingTask, visibilita: e.target.value })}
+                      className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm bg-white"
+                    >
+                      <option value="Pubblica">Pubblica</option>
+                      <option value="Privata">Privata</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Gruppo</label>
+                    <select
+                      value={editingTask.gruppo_id || 'grp_family'}
+                      onChange={(e) => setEditingTask({ ...editingTask, gruppo_id: e.target.value })}
+                      disabled={editingTask.visibilita === 'Privata'}
+                      className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm bg-white disabled:bg-slate-100"
+                    >
+                      {groups.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.nome}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Tipologia</label>
+                    <select
+                      value={editingTask.tipologia_id || ''}
+                      onChange={(e) =>
+                        setEditingTask({ ...editingTask, tipologia_id: e.target.value || null })
+                      }
+                      className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm bg-white"
+                    >
+                      {categories.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.nome}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Ricorrenza con unità di misura esplicita */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">Ricorrenza</label>
+                      <select
+                        value={editingTask.ricorrenza?.tipo || 'nessuna'}
+                        onChange={(e) =>
+                          setEditingTask({
+                            ...editingTask,
+                            ricorrenza: {
+                              ...(editingTask.ricorrenza || { intervallo: 1 }),
+                              tipo: e.target.value,
+                            },
+                          })
+                        }
+                        className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm bg-white"
+                      >
+                        <option value="nessuna">Nessuna</option>
+                        <option value="ore">Ad ore (alert / ripetizione)</option>
+                        <option value="giornaliera">Giornaliera</option>
+                        <option value="settimanale">Settimanale</option>
+                        <option value="mensile">Mensile</option>
+                        <option value="annuale">Annuale</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Intervallo{' '}
+                        {getRecurrenceUnitLabel(
+                          editingTask.ricorrenza?.tipo,
+                          editingTask.ricorrenza?.intervallo
+                        ) && (
+                          <span className="font-bold text-blue-600">
+                            (
+                            {getRecurrenceUnitLabel(
+                              editingTask.ricorrenza?.tipo,
+                              editingTask.ricorrenza?.intervallo
+                            )}
+                            )
+                          </span>
+                        )}
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min={1}
+                          disabled={(editingTask.ricorrenza?.tipo || 'nessuna') === 'nessuna'}
+                          value={editingTask.ricorrenza?.intervallo || 1}
+                          onChange={(e) =>
+                            setEditingTask({
+                              ...editingTask,
+                              ricorrenza: {
+                                ...(editingTask.ricorrenza || { tipo: 'nessuna' }),
+                                intervallo: Math.max(1, Number(e.target.value) || 1),
+                              },
+                            })
+                          }
+                          className="w-24 rounded-xl border border-slate-300 px-2.5 py-2 text-sm bg-white disabled:bg-slate-100 disabled:text-slate-400"
+                        />
+                        {getRecurrenceUnitLabel(
+                          editingTask.ricorrenza?.tipo,
+                          editingTask.ricorrenza?.intervallo
+                        ) && (
+                          <span className="text-xs font-semibold text-slate-600">
+                            {getRecurrenceUnitLabel(
+                              editingTask.ricorrenza?.tipo,
+                              editingTask.ricorrenza?.intervallo
+                            )}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {(editingTask.ricorrenza?.tipo || 'nessuna') !== 'nessuna' && (
+                    <p className="text-xs text-blue-700 bg-blue-50 border border-blue-100 rounded-lg px-2.5 py-1.5">
+                      🔁 {formatRecurrenceSummary(editingTask.ricorrenza)}
+                    </p>
+                  )}
+                </div>
+
+                {/* Promemoria anticipato prima della scadenza */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+                  <label className="flex items-center justify-between gap-2 cursor-pointer">
+                    <span className="text-xs font-semibold text-slate-700">
+                      Promemoria prima della scadenza
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(editingTask.promemoria?.attivo)}
+                      onChange={(e) =>
+                        setEditingTask({
+                          ...editingTask,
+                          promemoria: {
+                            attivo: e.target.checked,
+                            valore: editingTask.promemoria?.valore || 30,
+                            unita: editingTask.promemoria?.unita || 'minuti',
+                          },
+                        })
+                      }
+                      className="rounded border-slate-300"
+                    />
+                  </label>
+
+                  {editingTask.promemoria?.attivo && (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                            Quanto prima
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            value={editingTask.promemoria?.valore ?? 30}
+                            onChange={(e) =>
+                              setEditingTask({
+                                ...editingTask,
+                                promemoria: {
+                                  ...editingTask.promemoria,
+                                  valore: Math.max(1, Number(e.target.value) || 1),
+                                },
+                              })
+                            }
+                            className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                            Unità di misura
+                          </label>
+                          <select
+                            value={editingTask.promemoria?.unita || 'minuti'}
+                            onChange={(e) =>
+                              setEditingTask({
+                                ...editingTask,
+                                promemoria: {
+                                  ...editingTask.promemoria,
+                                  unita: e.target.value,
+                                },
+                              })
+                            }
+                            className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
+                          >
+                            <option value="minuti">
+                              {getReminderUnitLabel('minuti', editingTask.promemoria?.valore)}
+                            </option>
+                            <option value="ore">
+                              {getReminderUnitLabel('ore', editingTask.promemoria?.valore)}
+                            </option>
+                            <option value="giorni">
+                              {getReminderUnitLabel('giorni', editingTask.promemoria?.valore)}
+                            </option>
+                            <option value="settimane">
+                              {getReminderUnitLabel('settimane', editingTask.promemoria?.valore)}
+                            </option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                        ⏰ {formatReminderSummary(editingTask)}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 3: SottoAttività (aggiunta, modifica descrizione, spunta, rimozione + allegati) */}
+            {taskModalTab === 'SottoAttività' && (
+              <div className="space-y-3">
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Elenco sotto-attività
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newSubtaskTitle}
+                      onChange={(e) => setNewSubtaskTitle(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          if (!newSubtaskTitle.trim()) return;
+                          const nextSubs = [
+                            ...(editingTask.sottoattivita || []),
+                            { id: `sub_${Date.now()}`, titolo: newSubtaskTitle.trim(), done: false },
+                          ];
+                          setEditingTask({ ...editingTask, sottoattivita: nextSubs });
+                          setNewSubtaskTitle('');
+                        }
+                      }}
+                      placeholder="Aggiungi sotto-attività..."
+                      className="flex-1 min-w-0 rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!newSubtaskTitle.trim()) return;
+                        const nextSubs = [
+                          ...(editingTask.sottoattivita || []),
+                          { id: `sub_${Date.now()}`, titolo: newSubtaskTitle.trim(), done: false },
+                        ];
+                        setEditingTask({ ...editingTask, sottoattivita: nextSubs });
+                        setNewSubtaskTitle('');
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-slate-800 text-white text-xs font-semibold shrink-0"
+                    >
+                      + Aggiungi
+                    </button>
+                  </div>
+
+                  {(editingTask.sottoattivita || []).length === 0 ? (
+                    <p className="text-xs text-slate-400 py-3 text-center border border-dashed border-slate-200 rounded-xl">
+                      Nessuna sotto-attività inserita.
+                    </p>
+                  ) : (
+                    <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                      {(editingTask.sottoattivita || []).map((s) => (
+                        <div
+                          key={s.id}
+                          className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(s.done)}
+                            onChange={() =>
+                              setEditingTask({
+                                ...editingTask,
+                                sottoattivita: (editingTask.sottoattivita || []).map((item) =>
+                                  item.id === s.id ? { ...item, done: !item.done } : item
+                                ),
+                              })
+                            }
+                            className="rounded border-slate-300 shrink-0"
+                          />
+
+                          {editingSubtaskId === s.id ? (
+                            <input
+                              type="text"
+                              value={editingSubtaskText}
+                              onChange={(e) => setEditingSubtaskText(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleSaveEditedSubtask(s.id);
+                                }
+                              }}
+                              autoFocus
+                              className="flex-1 min-w-0 rounded-lg border border-blue-400 bg-white px-2.5 py-1 text-xs"
+                            />
+                          ) : (
+                            <span
+                              className={`flex-1 min-w-0 text-xs break-words ${
+                                s.done ? 'line-through text-slate-400' : 'text-slate-800'
+                              }`}
+                            >
+                              {s.titolo}
+                            </span>
+                          )}
+
+                          {editingSubtaskId === s.id ? (
+                            <button
+                              type="button"
+                              onClick={() => handleSaveEditedSubtask(s.id)}
+                              className="px-2.5 py-1 rounded-lg bg-blue-600 text-white text-xs font-semibold shrink-0"
+                            >
+                              Salva
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingSubtaskId(s.id);
+                                setEditingSubtaskText(s.titolo);
+                              }}
+                              className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 shrink-0"
+                            >
+                              Modifica
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingTask({
+                                ...editingTask,
+                                sottoattivita: (editingTask.sottoattivita || []).filter(
+                                  (item) => item.id !== s.id
+                                ),
+                              })
+                            }
+                            title="Rimuovi sotto-attività"
+                            className="px-2 py-1 rounded-lg text-rose-600 hover:bg-rose-50 text-xs font-semibold shrink-0"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Allegati */}
+                <div className="flex items-center justify-between border-t border-slate-100 pt-3">
+                  <label className="text-xs font-semibold text-blue-600 cursor-pointer hover:underline">
+                    + Allega foto / file
+                    <input
+                      type="file"
+                      accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.txt"
+                      onChange={(e) => handleFileAttachment(editingTask.id, e)}
+                      className="hidden"
+                    />
+                  </label>
+                  <span className="text-xs text-slate-400">
+                    {attachments.filter((a) => a.task_id === editingTask.id).length} allegati
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* Footer Azioni Modale */}
             <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
               <button
                 type="button"
